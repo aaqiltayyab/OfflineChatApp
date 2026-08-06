@@ -1,11 +1,16 @@
-import { useEffect, useState } from "react";
+import { Feather } from "@expo/vector-icons";
+import { useEffect, useRef, useState } from "react";
 import {
-  Button,
+  ActivityIndicator,
+  Animated,
+  Easing,
   FlatList,
+  Platform,
   StyleSheet,
   Text,
   ToastAndroid,
   TouchableOpacity,
+  UIManager,
   View,
 } from "react-native";
 import { subscribeOnPeersUpdates } from "react-native-wifi-p2p";
@@ -16,9 +21,20 @@ import {
   requestWifiPermissions,
 } from "../services/wifiService";
 
+// Android mein smooth list animations enable karne ke liye
+if (
+  Platform.OS === "android" &&
+  UIManager.setLayoutAnimationEnabledExperimental
+) {
+  UIManager.setLayoutAnimationEnabledExperimental(true);
+}
+
 const HomeScreen = ({ navigation }) => {
   const [devices, setDevices] = useState([]);
   const [isScanning, setIsScanning] = useState(false);
+
+  // Animation Value
+  const pulseAnim = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
     const setup = async () => {
@@ -32,17 +48,38 @@ const HomeScreen = ({ navigation }) => {
     const peerSubscription = subscribeOnPeersUpdates(({ devices }) => {
       setDevices(devices);
       setIsScanning(false);
+      pulseAnim.setValue(1); // Animation reset
     });
 
     return () => {
-      if (peerSubscription) {
-        peerSubscription.remove();
-      }
+      if (peerSubscription) peerSubscription.remove();
     };
   }, []);
 
+  // Radar Pulsing Animation
+  const startPulseAnimation = () => {
+    Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, {
+          toValue: 1.2,
+          duration: 800,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulseAnim, {
+          toValue: 1,
+          duration: 800,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]),
+    ).start();
+  };
+
   const handleScan = async () => {
     setIsScanning(true);
+    startPulseAnimation();
+    setDevices([]); // Puraani list clear karein
     await discoverDevices();
   };
 
@@ -59,46 +96,144 @@ const HomeScreen = ({ navigation }) => {
 
   return (
     <View style={styles.container}>
-      <Text style={styles.title}>Offline Radar</Text>
-      <Button
-        title={isScanning ? "Scanning..." : "Scan Nearby Phones"}
-        onPress={handleScan}
-        disabled={isScanning}
-      />
+      {/* Header Section */}
+      <View style={styles.header}>
+        <Feather name="shield" size={40} color="#2563EB" />
+        <Text style={styles.title}>SafeZone</Text>
+        <Text style={styles.subtitle}>Secure Offline Network</Text>
+      </View>
 
-      <FlatList
-        data={devices}
-        keyExtractor={(item) => item.deviceAddress}
-        style={{ width: "100%", marginTop: 20 }}
-        renderItem={({ item }) => (
-          <TouchableOpacity
-            style={styles.card}
-            onPress={() => handleConnect(item)}
-          >
-            <Text style={styles.name}>
-              {item.deviceName || "Unknown Device"}
-            </Text>
-            <Text style={styles.tap}>Tap to Connect</Text>
-          </TouchableOpacity>
-        )}
-      />
+      {/* Main Scan Button */}
+      <Animated.View
+        style={[
+          styles.scanButtonContainer,
+          { transform: [{ scale: isScanning ? pulseAnim : 1 }] },
+        ]}
+      >
+        <TouchableOpacity
+          style={[styles.scanButton, isScanning && styles.scanningButtonActive]}
+          onPress={handleScan}
+          disabled={isScanning}
+          activeOpacity={0.8}
+        >
+          {isScanning ? (
+            <ActivityIndicator size="large" color="#fff" />
+          ) : (
+            <Feather name="radio" size={32} color="#fff" />
+          )}
+        </TouchableOpacity>
+      </Animated.View>
+      <Text style={styles.scanText}>
+        {isScanning ? "Scanning for devices..." : "Tap to scan nearby phones"}
+      </Text>
+
+      {/* Devices List */}
+      <View style={styles.listContainer}>
+        <Text style={styles.listHeader}>
+          {devices.length > 0 ? "Available Devices" : ""}
+        </Text>
+        <FlatList
+          data={devices}
+          keyExtractor={(item) => item.deviceAddress}
+          showsVerticalScrollIndicator={false}
+          renderItem={({ item }) => (
+            <TouchableOpacity
+              style={styles.card}
+              onPress={() => handleConnect(item)}
+              activeOpacity={0.7}
+            >
+              <View style={styles.cardIcon}>
+                <Feather name="smartphone" size={24} color="#475569" />
+              </View>
+              <View style={styles.cardContent}>
+                <Text style={styles.name}>
+                  {item.deviceName || "Unknown Device"}
+                </Text>
+                <Text style={styles.address}>{item.deviceAddress}</Text>
+              </View>
+              <Feather name="chevron-right" size={24} color="#CBD5E1" />
+            </TouchableOpacity>
+          )}
+        />
+      </View>
     </View>
   );
 };
 
 const styles = StyleSheet.create({
-  container: { flex: 1, padding: 20, alignItems: "center" },
-  title: { fontSize: 24, fontWeight: "bold", marginBottom: 20 },
-  card: {
-    padding: 15,
-    marginVertical: 8,
-    backgroundColor: "#fff",
-    width: "100%",
-    elevation: 2,
-    borderRadius: 8,
+  container: { flex: 1, backgroundColor: "#F8FAFC" },
+  header: { alignItems: "center", marginTop: 40, marginBottom: 30 },
+  title: {
+    fontSize: 28,
+    fontWeight: "800",
+    color: "#0F172A",
+    marginTop: 10,
+    letterSpacing: 0.5,
   },
-  name: { fontSize: 18, fontWeight: "bold" },
-  tap: { color: "#007bff", marginTop: 5, fontWeight: "bold" },
+  subtitle: { fontSize: 14, color: "#64748B", marginTop: 4 },
+
+  scanButtonContainer: {
+    alignItems: "center",
+    justifyContent: "center",
+    marginVertical: 20,
+  },
+  scanButton: {
+    width: 80,
+    height: 80,
+    borderRadius: 40,
+    backgroundColor: "#2563EB",
+    alignItems: "center",
+    justifyContent: "center",
+    elevation: 8,
+    shadowColor: "#2563EB",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+  },
+  scanningButtonActive: { backgroundColor: "#3B82F6" },
+  scanText: {
+    textAlign: "center",
+    fontSize: 14,
+    color: "#64748B",
+    marginBottom: 30,
+    fontWeight: "500",
+  },
+
+  listContainer: { flex: 1, paddingHorizontal: 20 },
+  listHeader: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: "#94A3B8",
+    marginBottom: 10,
+    textTransform: "uppercase",
+    letterSpacing: 1,
+  },
+
+  card: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#fff",
+    padding: 16,
+    marginBottom: 12,
+    borderRadius: 16,
+    elevation: 2,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.05,
+    shadowRadius: 4,
+  },
+  cardIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: "#F1F5F9",
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 16,
+  },
+  cardContent: { flex: 1 },
+  name: { fontSize: 16, fontWeight: "700", color: "#1E293B", marginBottom: 4 },
+  address: { fontSize: 12, color: "#94A3B8" },
 });
 
 export default HomeScreen;

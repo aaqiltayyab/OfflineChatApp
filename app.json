@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "OfflineMeshApp",
+    "name": "SafeZone",
     "slug": "offlinemeshapp",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -20,7 +20,7 @@
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#ffffff"
       },
-      "package": "com.safezone.offlinemeshapp",
+      "package": "com.safezone.safezone",
       "permissions": [
         "INTERNET",
         "ACCESS_NETWORK_STATE",
@@ -46,6 +46,11 @@
           }
         }
       ]
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "7255e397-d348-43cc-9831-cf928a25eb04"
+      }
+    }
   }
 }
