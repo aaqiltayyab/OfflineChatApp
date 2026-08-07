@@ -14,46 +14,51 @@ import { respondToFriendRequest } from "../services/socketService";
 import { useContactStore } from "../store/useContactStore";
 
 const RequestsScreen = ({ navigation }) => {
-  const pendingRequests = useContactStore((s) => s.pendingRequests);
+  const storePendingRequests = useContactStore((s) => s.pendingRequests);
+  const [hiddenRequests, setHiddenRequests] = useState(new Set());
   const [busyId, setBusyId] = useState(null);
 
   const handleRespond = async (requestId, accept) => {
     if (busyId) return;
 
     setBusyId(requestId);
+    setHiddenRequests((prev) => new Set(prev).add(requestId));
 
     try {
       await respondToFriendRequest(requestId, accept);
-
       ToastAndroid.show(
         accept ? "Friend added" : "Request declined",
         ToastAndroid.SHORT,
       );
-
-      if (accept) {
-        navigation.goBack();
-      }
+      if (accept) navigation.goBack();
     } catch (error) {
       console.error("Respond to request error:", error);
       ToastAndroid.show("Something went wrong", ToastAndroid.SHORT);
+      setHiddenRequests((prev) => {
+        const newSet = new Set(prev);
+        newSet.delete(requestId);
+        return newSet;
+      });
     } finally {
       setBusyId(null);
     }
   };
+
+  const visibleRequests = storePendingRequests.filter(
+    (req) => !hiddenRequests.has(req.requestId),
+  );
 
   const renderItem = ({ item }) => (
     <View style={styles.card}>
       <View style={styles.avatar}>
         <Feather name="user" size={22} color="#2563EB" />
       </View>
-
       <View style={styles.info}>
         <Text style={styles.name} numberOfLines={1}>
-          {item.fromName}
+          {item.fromName || "SafeZone User"}
         </Text>
         <Text style={styles.sub}>wants to add you as a friend</Text>
       </View>
-
       <View style={styles.actions}>
         <Pressable
           style={[styles.actionBtn, styles.acceptBtn]}
@@ -62,7 +67,6 @@ const RequestsScreen = ({ navigation }) => {
         >
           <Feather name="check" size={16} color="#FFFFFF" />
         </Pressable>
-
         <Pressable
           style={[styles.actionBtn, styles.rejectBtn]}
           disabled={busyId === item.requestId}
@@ -86,9 +90,8 @@ const RequestsScreen = ({ navigation }) => {
         <Text style={styles.headerTitle}>Friend Requests</Text>
         <View style={{ width: 40 }} />
       </View>
-
       <FlatList
-        data={pendingRequests}
+        data={visibleRequests}
         keyExtractor={(item) => item.requestId}
         renderItem={renderItem}
         contentContainerStyle={styles.list}
@@ -127,9 +130,7 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     color: "#0F172A",
   },
-
   list: { padding: 16, flexGrow: 1 },
-
   card: {
     flexDirection: "row",
     alignItems: "center",
@@ -152,7 +153,6 @@ const styles = StyleSheet.create({
   info: { flex: 1 },
   name: { fontSize: 15, fontWeight: "800", color: "#1E293B" },
   sub: { fontSize: 12, color: "#94A3B8", marginTop: 2 },
-
   actions: { flexDirection: "row" },
   actionBtn: {
     width: 34,
@@ -164,7 +164,6 @@ const styles = StyleSheet.create({
   },
   acceptBtn: { backgroundColor: "#22C55E" },
   rejectBtn: { backgroundColor: "#FEE2E2" },
-
   emptyBox: { alignItems: "center", justifyContent: "center", paddingTop: 60 },
   emptyText: { marginTop: 10, fontSize: 13, color: "#94A3B8" },
 });

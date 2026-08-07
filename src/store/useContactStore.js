@@ -4,86 +4,47 @@ import { create } from "zustand";
 const CONTACTS_KEY = "@safezone_contacts_v2";
 const REQUESTS_KEY = "@safezone_requests_v2";
 const SENT_KEY = "@safezone_sent_requests_v2";
-
-/*
-  Contact status values:
-  "online"        -> currently connected via active TCP socket
-  "offline"       -> saved contact, not connected, but seen in last WiFi scan
-  "out_of_range"  -> saved contact, not seen in WiFi range at all
-*/
+const REJECTED_KEY = "@safezone_rejected_v2";
 
 export const useContactStore = create((set, get) => ({
     contacts: [],
-    pendingRequests: [], // incoming requests waiting for MY decision
-    sentRequests: [], // requests I sent, waiting for THEIR decision
+    pendingRequests: [],
+    sentRequests: [],
+    rejectedRequests: [],
     loaded: false,
-
-    /* ========================================================
-       LOAD
-    ======================================================== */
 
     loadContacts: async () => {
         try {
-            const [contactsRaw, requestsRaw, sentRaw] = await Promise.all([
+            const [contactsRaw, requestsRaw, sentRaw, rejectedRaw] = await Promise.all([
                 AsyncStorage.getItem(CONTACTS_KEY),
                 AsyncStorage.getItem(REQUESTS_KEY),
                 AsyncStorage.getItem(SENT_KEY),
+                AsyncStorage.getItem(REJECTED_KEY),
             ]);
 
-            let contacts = [];
-            let pendingRequests = [];
-            let sentRequests = [];
+            let contacts = contactsRaw ? JSON.parse(contactsRaw) : [];
+            let pendingRequests = requestsRaw ? JSON.parse(requestsRaw) : [];
+            let sentRequests = sentRaw ? JSON.parse(sentRaw) : [];
+            let rejectedRequests = rejectedRaw ? JSON.parse(rejectedRaw) : [];
 
-            try {
-                contacts = contactsRaw ? JSON.parse(contactsRaw) : [];
-            } catch {
-                contacts = [];
-            }
+            contacts = Array.isArray(contacts) ? contacts : [];
+            pendingRequests = Array.isArray(pendingRequests) ? pendingRequests : [];
+            sentRequests = Array.isArray(sentRequests) ? sentRequests : [];
+            rejectedRequests = Array.isArray(rejectedRequests) ? rejectedRequests : [];
 
-            try {
-                pendingRequests = requestsRaw ? JSON.parse(requestsRaw) : [];
-            } catch {
-                pendingRequests = [];
-            }
-
-            try {
-                sentRequests = sentRaw ? JSON.parse(sentRaw) : [];
-            } catch {
-                sentRequests = [];
-            }
-
-            if (!Array.isArray(contacts)) contacts = [];
-            if (!Array.isArray(pendingRequests)) pendingRequests = [];
-            if (!Array.isArray(sentRequests)) sentRequests = [];
-
-            // Everyone starts as out_of_range until a scan/socket proves otherwise.
             contacts = contacts.map((c) => ({ ...c, status: "out_of_range" }));
 
-            set({ contacts, pendingRequests, sentRequests, loaded: true });
+            set({ contacts, pendingRequests, sentRequests, rejectedRequests, loaded: true });
         } catch (error) {
-            console.error("Failed to load contacts:", error);
-
-            set({
-                contacts: [],
-                pendingRequests: [],
-                sentRequests: [],
-                loaded: true,
-            });
+            set({ contacts: [], pendingRequests: [], sentRequests: [], rejectedRequests: [], loaded: true });
         }
     },
-
-    /* ========================================================
-       SAVE / UPSERT CONTACT (called after a request is accepted)
-    ======================================================== */
 
     saveContact: async (contact) => {
         try {
             const current = get().contacts;
-
             const existingIndex = current.findIndex(
-                (item) =>
-                    item.peerId === contact.peerId ||
-                    (contact.deviceAddress && item.deviceAddress === contact.deviceAddress),
+                (item) => item.peerId === contact.peerId || (contact.deviceAddress && item.deviceAddress === contact.deviceAddress),
             );
 
             const normalized = {
@@ -96,7 +57,6 @@ export const useContactStore = create((set, get) => ({
             };
 
             let updated;
-
             if (existingIndex >= 0) {
                 updated = [...current];
                 updated[existingIndex] = { ...updated[existingIndex], ...normalized };
@@ -105,136 +65,71 @@ export const useContactStore = create((set, get) => ({
             }
 
             set({ contacts: updated });
-
             await AsyncStorage.setItem(CONTACTS_KEY, JSON.stringify(updated));
+
+            // Agar ye peer pehle Rejected list me tha aur ab dobara friend ban gaya hai,
+            // to use Rejected list se hamesha ke liye hata do.
+            const rejected = get().rejectedRequests;
+            const stillRejected = rejected.filter(
+                (r) =>
+                    r.toPeerId !== normalized.peerId &&
+                    r.fromPeerId !== normalized.peerId &&
+                    (!normalized.deviceAddress || r.deviceAddress !== normalized.deviceAddress),
+            );
+            if (stillRejected.length !== rejected.length) {
+                set({ rejectedRequests: stillRejected });
+                await AsyncStorage.setItem(REJECTED_KEY, JSON.stringify(stillRejected));
+            }
 
             return normalized;
         } catch (error) {
-            console.error("saveContact error:", error);
             return null;
         }
     },
 
     removeContact: async (peerId) => {
         const updated = get().contacts.filter((c) => c.peerId !== peerId);
-
         set({ contacts: updated });
-
-        try {
-            await AsyncStorage.setItem(CONTACTS_KEY, JSON.stringify(updated));
-        } catch (error) {
-            console.error("removeContact error:", error);
-        }
+        await AsyncStorage.setItem(CONTACTS_KEY, JSON.stringify(updated));
     },
-
-    /* ========================================================
-       PRESENCE
-       status per contact: online / offline / out_of_range
-    ======================================================== */
 
     updateContactStatus: async (peerId, status) => {
         if (!peerId) return;
-
         const current = get().contacts;
-
         const updated = current.map((contact) =>
             contact.peerId === peerId
-                ? {
-                    ...contact,
-                    status,
-                    lastSeen: status !== "out_of_range" ? Date.now() : contact.lastSeen,
-                }
+                ? { ...contact, status, lastSeen: status !== "out_of_range" ? Date.now() : contact.lastSeen }
                 : contact,
         );
-
         set({ contacts: updated });
-
-        try {
-            await AsyncStorage.setItem(CONTACTS_KEY, JSON.stringify(updated));
-        } catch (error) {
-            console.error("updateContactStatus error:", error);
-        }
+        await AsyncStorage.setItem(CONTACTS_KEY, JSON.stringify(updated));
     },
 
-    /*
-      Given the latest list of devices seen in a WiFi Direct scan,
-      mark saved contacts as "offline" (in range, not connected) if their
-      deviceAddress shows up, otherwise "out_of_range". Never downgrades a
-      contact that is currently "online" (actively connected).
-    */
     syncPresenceFromScan: async (nearbyDevices) => {
-        const nearbyAddresses = new Set(
-            (nearbyDevices || []).map((d) => String(d?.deviceAddress || "").trim()),
-        );
-
+        const nearbyAddresses = new Set((nearbyDevices || []).map((d) => String(d?.deviceAddress || "").trim()));
         const current = get().contacts;
-
         const updated = current.map((contact) => {
             if (contact.status === "online") return contact;
-
             const inRange = nearbyAddresses.has(String(contact.deviceAddress || "").trim());
-
-            return {
-                ...contact,
-                status: inRange ? "offline" : "out_of_range",
-            };
+            return { ...contact, status: inRange ? "offline" : "out_of_range" };
         });
-
         set({ contacts: updated });
-
-        try {
-            await AsyncStorage.setItem(CONTACTS_KEY, JSON.stringify(updated));
-        } catch (error) {
-            console.error("syncPresenceFromScan error:", error);
-        }
+        await AsyncStorage.setItem(CONTACTS_KEY, JSON.stringify(updated));
     },
 
-    /* ========================================================
-       INCOMING REQUESTS (someone wants to add me)
-    ======================================================== */
-
     addPendingRequest: async (request) => {
-        try {
-            const current = get().pendingRequests;
+        const current = get().pendingRequests;
+        if (current.some((item) => item.requestId === request.requestId || item.fromPeerId === request.fromPeerId)) return;
 
-            const alreadyExists = current.some(
-                (item) =>
-                    item.requestId === request.requestId || item.fromPeerId === request.fromPeerId,
-            );
-
-            if (alreadyExists) return;
-
-            const updated = [
-                ...current,
-                {
-                    requestId: request.requestId,
-                    fromPeerId: request.fromPeerId,
-                    fromName: request.fromName || "SafeZone User",
-                    deviceAddress: request.deviceAddress || "",
-                    createdAt: request.createdAt || Date.now(),
-                },
-            ];
-
-            set({ pendingRequests: updated });
-
-            await AsyncStorage.setItem(REQUESTS_KEY, JSON.stringify(updated));
-        } catch (error) {
-            console.error("addPendingRequest error:", error);
-        }
+        const updated = [...current, { ...request, createdAt: request.createdAt || Date.now() }];
+        set({ pendingRequests: updated });
+        await AsyncStorage.setItem(REQUESTS_KEY, JSON.stringify(updated));
     },
 
     removePendingRequest: async (requestId) => {
-        const updated = get().pendingRequests.filter(
-            (request) => request.requestId !== requestId,
-        );
-
+        const updated = get().pendingRequests.filter((request) => request.requestId !== requestId);
         set({ pendingRequests: updated });
-
-        try {
-            await AsyncStorage.setItem(REQUESTS_KEY, JSON.stringify(updated));
-        } catch (error) {
-            console.error("removePendingRequest error:", error);
-        }
+        await AsyncStorage.setItem(REQUESTS_KEY, JSON.stringify(updated));
     },
 
     acceptPendingRequest: async (requestId) => {
@@ -251,59 +146,36 @@ export const useContactStore = create((set, get) => ({
         });
 
         await get().removePendingRequest(requestId);
-
         return request;
     },
 
     rejectPendingRequest: async (requestId) => {
+        const request = get().pendingRequests.find((item) => item.requestId === requestId);
+        if (request) {
+            const rejected = get().rejectedRequests;
+            if (!rejected.some(r => r.fromPeerId === request.fromPeerId)) {
+                const updatedRejected = [...rejected, { ...request, rejectedAt: Date.now() }];
+                set({ rejectedRequests: updatedRejected });
+                await AsyncStorage.setItem(REJECTED_KEY, JSON.stringify(updatedRejected));
+            }
+        }
         await get().removePendingRequest(requestId);
     },
 
-    /* ========================================================
-       OUTGOING REQUESTS (I asked someone to add me)
-    ======================================================== */
-
     addSentRequest: async (request) => {
-        try {
-            const current = get().sentRequests;
-
-            const alreadyExists = current.some(
-                (item) => item.toPeerId === request.toPeerId,
-            );
-
-            if (alreadyExists) return;
-
-            const updated = [
-                ...current,
-                {
-                    toPeerId: request.toPeerId,
-                    toName: request.toName || "SafeZone User",
-                    deviceAddress: request.deviceAddress || "",
-                    createdAt: Date.now(),
-                },
-            ];
-
-            set({ sentRequests: updated });
-
-            await AsyncStorage.setItem(SENT_KEY, JSON.stringify(updated));
-        } catch (error) {
-            console.error("addSentRequest error:", error);
-        }
+        const current = get().sentRequests;
+        if (current.some((item) => item.toPeerId === request.toPeerId)) return;
+        const updated = [...current, { ...request, createdAt: Date.now() }];
+        set({ sentRequests: updated });
+        await AsyncStorage.setItem(SENT_KEY, JSON.stringify(updated));
     },
 
     removeSentRequest: async (toPeerId) => {
-        const updated = get().sentRequests.filter((r) => r.toPeerId !== toPeerId);
-
+        const updated = get().sentRequests.filter((r) => r.toPeerId !== toPeerId && r.deviceAddress !== toPeerId && r.requestId !== toPeerId);
         set({ sentRequests: updated });
-
-        try {
-            await AsyncStorage.setItem(SENT_KEY, JSON.stringify(updated));
-        } catch (error) {
-            console.error("removeSentRequest error:", error);
-        }
+        await AsyncStorage.setItem(SENT_KEY, JSON.stringify(updated));
     },
 
-    // Called when the other side accepts my outgoing request.
     resolveSentRequestAccepted: async (fromPeerId, fromName, deviceAddress) => {
         await get().saveContact({
             peerId: fromPeerId,
@@ -313,25 +185,50 @@ export const useContactStore = create((set, get) => ({
             status: "online",
             lastSeen: Date.now(),
         });
-
         await get().removeSentRequest(fromPeerId);
     },
 
-    isAlreadyContact: (peerId) => {
-        return get().contacts.some((c) => c.peerId === peerId);
+    removeAndRejectContact: async (peerId, deviceAddress, name) => {
+        const currentContacts = get().contacts;
+        const filteredContacts = currentContacts.filter((c) => c.peerId !== peerId);
+
+        const currentRejected = get().rejectedRequests;
+        const isAlreadyRejected = currentRejected.some(r => r.toPeerId === peerId);
+
+        let updatedRejected = currentRejected;
+        if (!isAlreadyRejected) {
+            updatedRejected = [
+                ...currentRejected,
+                {
+                    requestId: `unfriend_${Date.now()}`,
+                    deviceAddress: deviceAddress || "",
+                    toName: name || "SafeZone User",
+                    toPeerId: peerId,
+                    status: "rejected",
+                    rejectedAt: Date.now()
+                }
+            ];
+        }
+
+        set({ contacts: filteredContacts, rejectedRequests: updatedRejected });
+        await AsyncStorage.setItem(CONTACTS_KEY, JSON.stringify(filteredContacts));
+        await AsyncStorage.setItem(REJECTED_KEY, JSON.stringify(updatedRejected));
     },
 
-    hasSentRequestTo: (peerId) => {
-        return get().sentRequests.some((r) => r.toPeerId === peerId);
+    // Rejected list se hamesha ke liye (permanently) ek entry delete karta hai.
+    // identifier requestId, toPeerId, fromPeerId, ya deviceAddress me se koi bhi ho sakta hai.
+    deleteRejectedRequest: async (identifier) => {
+        const updated = get().rejectedRequests.filter(
+            (r) =>
+                r.requestId !== identifier &&
+                r.toPeerId !== identifier &&
+                r.fromPeerId !== identifier &&
+                r.deviceAddress !== identifier,
+        );
+        set({ rejectedRequests: updated });
+        await AsyncStorage.setItem(REJECTED_KEY, JSON.stringify(updated));
     },
 
-    getAcceptedContact: () => {
-        return get().contacts.find((contact) => contact.accepted === true) || null;
-    },
-
-    clearAllContacts: async () => {
-        set({ contacts: [], pendingRequests: [], sentRequests: [] });
-
-        await AsyncStorage.multiRemove([CONTACTS_KEY, REQUESTS_KEY, SENT_KEY]);
-    },
+    isAlreadyContact: (peerId) => get().contacts.some((c) => c.peerId === peerId),
+    hasSentRequestTo: (peerId) => get().sentRequests.some((r) => r.toPeerId === peerId),
 }));

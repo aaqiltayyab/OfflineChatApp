@@ -1,26 +1,70 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { NavigationContainer } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
+import { useEffect, useState } from "react";
+import { ActivityIndicator, View } from "react-native";
 
 import ChatScreen from "../screens/ChatScreen";
 import GroupChatScreen from "../screens/GroupChatScreen";
 import GroupCreateScreen from "../screens/GroupCreateScreen";
+import GroupSettingsScreen from "../screens/GroupSettingsScreen";
 import HomeScreen from "../screens/HomeScreen";
-import RequestsScreen from "../screens/RequestsScreen";
+import LandingScreen from "../screens/LandingScreen";
+import LoginScreen from "../screens/LoginScreen";
+import ProfileScreen from "../screens/ProfileScreen";
+import SignupScreen from "../screens/SignupScreen";
 
 const Stack = createNativeStackNavigator();
 
 const AppNavigator = () => {
+  const [initialRoute, setInitialRoute] = useState(null);
+
+  useEffect(() => {
+    const checkAuth = async () => {
+      try {
+        // FOOLPROOF LOGIN CHECK: Sirf ye simple flag check hoga ab
+        const isLoggedIn = await AsyncStorage.getItem("@safezone_logged_in");
+        if (isLoggedIn === "true") {
+          setInitialRoute("Home");
+          return;
+        }
+      } catch (error) {}
+
+      setInitialRoute("Landing");
+    };
+    checkAuth();
+  }, []);
+
+  if (!initialRoute) {
+    return (
+      <View
+        style={{
+          flex: 1,
+          justifyContent: "center",
+          alignItems: "center",
+          backgroundColor: "#F8FAFC",
+        }}
+      >
+        <ActivityIndicator size="large" color="#3B82F6" />
+      </View>
+    );
+  }
+
   return (
     <NavigationContainer>
       <Stack.Navigator
-        initialRouteName="Home"
+        initialRouteName={initialRoute}
         screenOptions={{ headerShown: false, animation: "slide_from_right" }}
       >
+        <Stack.Screen name="Landing" component={LandingScreen} />
+        <Stack.Screen name="Signup" component={SignupScreen} />
+        <Stack.Screen name="Login" component={LoginScreen} />
         <Stack.Screen name="Home" component={HomeScreen} />
-        <Stack.Screen name="Requests" component={RequestsScreen} />
+        <Stack.Screen name="Profile" component={ProfileScreen} />
         <Stack.Screen name="Chat" component={ChatScreen} />
         <Stack.Screen name="GroupCreate" component={GroupCreateScreen} />
         <Stack.Screen name="GroupChat" component={GroupChatScreen} />
+        <Stack.Screen name="GroupSettings" component={GroupSettingsScreen} />
       </Stack.Navigator>
     </NavigationContainer>
   );

@@ -1,6 +1,7 @@
 import { Feather } from "@expo/vector-icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  Alert,
   FlatList,
   KeyboardAvoidingView,
   Platform,
@@ -13,21 +14,18 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import {
+  connectAndRequestFriend,
   flushOutbox,
   sendDirectMessage,
   startChatConnection,
+  unfriendUser,
 } from "../services/socketService";
-import { getNearbyDevices } from "../services/wifiService";
 
+import { getNearbyDevices } from "../services/wifiService";
 import { useChatStore } from "../store/useChatStore";
 import { useContactStore } from "../store/useContactStore";
 
-// IMPORTANT: reuse the same array reference every render.
-// Returning a fresh `[]` from a zustand selector every time causes an
-// infinite re-render loop ("Maximum update depth exceeded"), because
-// zustand thinks the selected value changed on every single render.
 const EMPTY_MESSAGES = [];
-
 const STATUS_META = {
   online: { color: "#22C55E", label: "Online" },
   offline: { color: "#F59E0B", label: "Nearby" },
@@ -36,46 +34,43 @@ const STATUS_META = {
 
 const ChatScreen = ({ route, navigation }) => {
   const { peerId, contactName } = route.params || {};
-
   const [inputText, setInputText] = useState("");
   const flatListRef = useRef(null);
 
   const loadMessages = useChatStore((s) => s.loadMessages);
   const isLoaded = useChatStore((s) => s.isLoaded);
+  const markConversationRead = useChatStore((s) => s.markConversationRead);
+  const setActiveConversation = useChatStore((s) => s.setActiveConversation);
+
   const messages = useChatStore(
     (s) => s.conversations[peerId]?.messages || EMPTY_MESSAGES,
   );
-
   const contact = useContactStore((s) =>
     s.contacts.find((c) => c.peerId === peerId),
   );
   const syncPresenceFromScan = useContactStore((s) => s.syncPresenceFromScan);
 
-  const statusMeta = STATUS_META[contact?.status] || STATUS_META.out_of_range;
-
-  /* ============================================================
-     LOAD + MAINTAIN CONNECTION
-  ============================================================ */
+  // NAYA: Check agar banda unfriended hai
+  const isUnfriended = !contact;
+  const statusMeta = isUnfriended
+    ? STATUS_META.out_of_range
+    : STATUS_META[contact?.status] || STATUS_META.out_of_range;
 
   useEffect(() => {
     let mounted = true;
-
     const init = async () => {
       if (!isLoaded) await loadMessages();
       if (!mounted) return;
-
+      setActiveConversation(peerId);
+      await markConversationRead(peerId);
       await startChatConnection();
       await flushOutbox();
     };
-
     init();
 
     const timer = setInterval(async () => {
-      if (!mounted) return;
-
-      await startChatConnection();
+      if (!mounted || isUnfriended) return; // Unfriended hai to sync mat karo
       await flushOutbox();
-
       try {
         const nearby = await getNearbyDevices();
         if (mounted) syncPresenceFromScan(nearby);
@@ -85,47 +80,85 @@ const ChatScreen = ({ route, navigation }) => {
     return () => {
       mounted = false;
       clearInterval(timer);
+      setActiveConversation(null);
     };
-  }, []);
-
-  /* ============================================================
-     AUTO SCROLL
-  ============================================================ */
+  }, [peerId, isUnfriended]);
 
   useEffect(() => {
-    if (!messages.length) return;
-
-    const timer = setTimeout(() => {
-      flatListRef.current?.scrollToEnd({ animated: true });
-    }, 100);
-
-    return () => clearTimeout(timer);
-  }, [messages.length]);
-
-  /* ============================================================
-     SEND
-  ============================================================ */
+    if (!peerId) return;
+    markConversationRead(peerId);
+  }, [peerId, messages.length]);
 
   const handleSend = async () => {
     const text = inputText.trim();
-    if (!text || !peerId) return;
-
+    if (!text || !peerId || isUnfriended) return;
     setInputText("");
-
     sendDirectMessage(peerId, text, contact?.deviceName || contactName);
-
     setTimeout(() => {
       flatListRef.current?.scrollToEnd({ animated: true });
     }, 100);
   };
 
-  /* ============================================================
-     RENDER MESSAGE
-  ============================================================ */
+  const handleOptions = () => {
+    if (isUnfriended) return; // Pehle se unfriended hai to kuch mat karo
+    Alert.alert(
+      "Unfriend User",
+      `Are you sure you want to unfriend ${contact?.deviceName || contactName}? You will not be able to send them messages.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Unfriend",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              if (unfriendUser) {
+                // NOTE: Ab yahan se sirf contact list se hategi, chat HISTORY delete nahi hogi
+                await unfriendUser(
+                  peerId,
+                  contact?.deviceAddress,
+                  contact?.deviceName || contactName,
+                );
+              }
+            } catch (error) {
+              console.error("Failed to unfriend:", error);
+            }
+          },
+        },
+      ],
+    );
+  };
+
+  // NAYA: Dobara request bhejne ke liye function
+  const handleReAddFriend = async () => {
+    // Is device ka address rejected list se nikalo (agar available ho)
+    const rejectedContact = useContactStore
+      .getState()
+      .rejectedRequests.find(
+        (r) => r.toPeerId === peerId || r.fromPeerId === peerId,
+      );
+    const address = rejectedContact?.deviceAddress;
+
+    if (address) {
+      Alert.alert("Request Friend", `Send friend request to ${contactName}?`, [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Send",
+          onPress: async () => {
+            await connectAndRequestFriend(address);
+            navigation.navigate("Home");
+          },
+        },
+      ]);
+    } else {
+      Alert.alert(
+        "Cannot Re-add",
+        "Device address not found. Please scan and add them from Discover tab.",
+      );
+    }
+  };
 
   const renderMessage = ({ item }) => {
     const isMe = item.sender === "me";
-
     return (
       <View
         style={[
@@ -138,7 +171,6 @@ const ChatScreen = ({ route, navigation }) => {
             <Feather name="user" size={13} color="#64748B" />
           </View>
         )}
-
         <View
           style={[styles.bubble, isMe ? styles.myBubble : styles.otherBubble]}
         >
@@ -150,19 +182,12 @@ const ChatScreen = ({ route, navigation }) => {
           >
             {item.text}
           </Text>
-
           <View style={styles.messageMeta}>
-            {item.time && (
-              <Text
-                style={[
-                  styles.timeText,
-                  isMe ? styles.myTime : styles.otherTime,
-                ]}
-              >
-                {item.time}
-              </Text>
-            )}
-
+            <Text
+              style={[styles.timeText, isMe ? styles.myTime : styles.otherTime]}
+            >
+              {item.time}
+            </Text>
             {isMe && (
               <Feather
                 name={item.status === "pending" ? "clock" : "check"}
@@ -180,7 +205,7 @@ const ChatScreen = ({ route, navigation }) => {
   const EmptyChat = () => (
     <View style={styles.emptyContainer}>
       <View style={styles.emptyIcon}>
-        <Feather name="shield" size={28} color="#2563EB" />
+        <Feather name="lock" size={28} color="#2563EB" />
       </View>
       <Text style={styles.emptyTitle}>Secure Chat</Text>
       <Text style={styles.emptySubtitle}>
@@ -188,12 +213,6 @@ const ChatScreen = ({ route, navigation }) => {
       </Text>
     </View>
   );
-
-  const placeholderText = useMemo(() => {
-    if (contact?.status === "online") return "Write a message...";
-    if (contact?.status === "offline") return "In range — will sync shortly...";
-    return "Out of range — message will queue...";
-  }, [contact?.status]);
 
   return (
     <SafeAreaView
@@ -210,33 +229,63 @@ const ChatScreen = ({ route, navigation }) => {
             style={styles.backButton}
             onPress={() => navigation.goBack()}
           >
-            <Feather name="arrow-left" size={21} color="#0F172A" />
+            <Feather name="arrow-left" size={22} color="#0F172A" />
           </TouchableOpacity>
-
-          <View style={styles.headerAvatar}>
-            <Feather name="user" size={19} color="#2563EB" />
-          </View>
-
-          <View style={styles.headerInfo}>
+          <TouchableOpacity style={styles.headerAvatar} onPress={handleOptions}>
+            <Feather
+              name="user"
+              size={19}
+              color={isUnfriended ? "#94A3B8" : "#2563EB"}
+            />
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.headerInfo}
+            onPress={handleOptions}
+            disabled={isUnfriended}
+          >
             <Text style={styles.headerTitle} numberOfLines={1}>
               {contact?.deviceName || contactName || "Chat"}
             </Text>
-
             <View style={styles.headerStatus}>
               <View
                 style={[
                   styles.statusDot,
-                  { backgroundColor: statusMeta.color },
+                  {
+                    backgroundColor: isUnfriended
+                      ? "#EF4444"
+                      : statusMeta.color,
+                  },
                 ]}
               />
-              <Text style={styles.headerStatusText}>{statusMeta.label}</Text>
+              <Text style={styles.headerStatusText}>
+                {isUnfriended ? "Unfriended" : statusMeta.label}
+              </Text>
             </View>
-          </View>
-
-          <View style={styles.headerShield}>
-            <Feather name="lock" size={15} color="#64748B" />
-          </View>
+          </TouchableOpacity>
+          {!isUnfriended && (
+            <TouchableOpacity
+              style={styles.headerOptions}
+              onPress={handleOptions}
+            >
+              <Feather name="more-vertical" size={20} color="#64748B" />
+            </TouchableOpacity>
+          )}
         </View>
+
+        {/* NAYA: Unfriended Banner */}
+        {isUnfriended && (
+          <View style={styles.unfriendedBanner}>
+            <Feather
+              name="info"
+              size={14}
+              color="#B45309"
+              style={{ marginRight: 6 }}
+            />
+            <Text style={styles.unfriendedBannerText}>
+              You are no longer friends with this user.
+            </Text>
+          </View>
+        )}
 
         <FlatList
           ref={flatListRef}
@@ -256,47 +305,70 @@ const ChatScreen = ({ route, navigation }) => {
           removeClippedSubviews={false}
         />
 
-        {contact?.status !== "online" && (
-          <View style={styles.offlineBar}>
-            <Feather
-              name={contact?.status === "offline" ? "wifi" : "wifi-off"}
-              size={14}
-              color="#64748B"
-            />
-            <Text style={styles.offlineText}>
-              {contact?.status === "offline"
-                ? "In WiFi range but not connected — trying automatically"
-                : "Out of range — messages will send once they're back nearby"}
-            </Text>
+        {isUnfriended ? (
+          <View style={styles.unfriendedActionArea}>
+            <TouchableOpacity
+              style={styles.reAddBtn}
+              onPress={handleReAddFriend}
+            >
+              <Feather
+                name="user-plus"
+                size={16}
+                color="#FFFFFF"
+                style={{ marginRight: 8 }}
+              />
+              <Text style={{ color: "#fff", fontWeight: "bold" }}>
+                Send Request to Re-add
+              </Text>
+            </TouchableOpacity>
           </View>
+        ) : (
+          <>
+            {contact?.status !== "online" && (
+              <View style={styles.offlineBar}>
+                <Feather
+                  name={contact?.status === "offline" ? "wifi" : "wifi-off"}
+                  size={14}
+                  color="#64748B"
+                />
+                <Text style={styles.offlineText}>
+                  {contact?.status === "offline"
+                    ? "In WiFi range but not connected — trying automatically"
+                    : "Out of range — messages will send once they're back nearby"}
+                </Text>
+              </View>
+            )}
+            <View style={styles.inputArea}>
+              <View style={styles.inputContainer}>
+                <TextInput
+                  style={styles.input}
+                  value={inputText}
+                  onChangeText={setInputText}
+                  placeholder={
+                    contact?.status === "online"
+                      ? "Write a message..."
+                      : "In range / offline..."
+                  }
+                  placeholderTextColor="#94A3B8"
+                  multiline
+                  maxLength={2000}
+                  textAlignVertical="center"
+                />
+              </View>
+              <TouchableOpacity
+                activeOpacity={0.8}
+                style={[
+                  styles.sendButton,
+                  !inputText.trim() && styles.sendDisabled,
+                ]}
+                onPress={handleSend}
+                disabled={!inputText.trim()}
+              >
+                <Feather name="send" size={18} color="#FFFFFF" />
+              </TouchableOpacity>
+            </View>
+          </>
         )}
-
-        <View style={styles.inputArea}>
-          <View style={styles.inputContainer}>
-            <TextInput
-              style={styles.input}
-              value={inputText}
-              onChangeText={setInputText}
-              placeholder={placeholderText}
-              placeholderTextColor="#94A3B8"
-              multiline
-              maxLength={2000}
-              textAlignVertical="center"
-            />
-          </View>
-
-          <TouchableOpacity
-            activeOpacity={0.8}
-            style={[
-              styles.sendButton,
-              !inputText.trim() && styles.sendDisabled,
-            ]}
-            onPress={handleSend}
-            disabled={!inputText.trim()}
-          >
-            <Feather name="send" size={18} color="#FFFFFF" />
-          </TouchableOpacity>
-        </View>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
@@ -305,7 +377,6 @@ const ChatScreen = ({ route, navigation }) => {
 const styles = StyleSheet.create({
   safeArea: { flex: 1, backgroundColor: "#F8FAFC" },
   container: { flex: 1, backgroundColor: "#F8FAFC" },
-
   header: {
     minHeight: 67,
     flexDirection: "row",
@@ -336,18 +407,40 @@ const styles = StyleSheet.create({
   headerStatus: { flexDirection: "row", alignItems: "center", marginTop: 3 },
   statusDot: { width: 7, height: 7, borderRadius: 4, marginRight: 5 },
   headerStatusText: { fontSize: 11, color: "#64748B" },
-  headerShield: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: "#F8FAFC",
+  headerOptions: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     alignItems: "center",
     justifyContent: "center",
   },
 
+  unfriendedBanner: {
+    backgroundColor: "#FEF3C7",
+    padding: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  unfriendedBannerText: { color: "#B45309", fontSize: 12, fontWeight: "bold" },
+  unfriendedActionArea: {
+    padding: 16,
+    backgroundColor: "#fff",
+    borderTopWidth: 1,
+    borderColor: "#E2E8F0",
+    alignItems: "center",
+  },
+  reAddBtn: {
+    backgroundColor: "#2563EB",
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+    borderRadius: 25,
+    flexDirection: "row",
+    alignItems: "center",
+  },
+
   chatArea: { paddingHorizontal: 14, paddingTop: 16, paddingBottom: 18 },
   emptyList: { flexGrow: 1 },
-
   messageRow: {
     width: "100%",
     flexDirection: "row",
@@ -356,7 +449,6 @@ const styles = StyleSheet.create({
   },
   messageRowMe: { justifyContent: "flex-end" },
   messageRowOther: { justifyContent: "flex-start" },
-
   smallAvatar: {
     width: 25,
     height: 25,
@@ -367,7 +459,6 @@ const styles = StyleSheet.create({
     marginRight: 6,
     marginBottom: 2,
   },
-
   bubble: {
     maxWidth: "79%",
     paddingHorizontal: 13,
@@ -382,11 +473,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#E2E8F0",
   },
-
   messageText: { fontSize: 15, lineHeight: 21 },
   myText: { color: "#FFFFFF" },
   otherText: { color: "#1E293B" },
-
   messageMeta: {
     flexDirection: "row",
     alignItems: "center",
@@ -396,7 +485,6 @@ const styles = StyleSheet.create({
   timeText: { fontSize: 9 },
   myTime: { color: "#DBEAFE" },
   otherTime: { color: "#94A3B8" },
-
   emptyContainer: {
     flex: 1,
     alignItems: "center",
@@ -420,7 +508,6 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     marginTop: 5,
   },
-
   offlineBar: {
     flexDirection: "row",
     alignItems: "center",
@@ -431,7 +518,6 @@ const styles = StyleSheet.create({
     borderTopColor: "#E2E8F0",
   },
   offlineText: { flex: 1, fontSize: 11, color: "#64748B", marginLeft: 7 },
-
   inputArea: {
     flexDirection: "row",
     alignItems: "flex-end",

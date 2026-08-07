@@ -20,6 +20,13 @@ let initialized = false;
 let initializingPromise = null;
 let discovering = false;
 
+// NAYA: har call par native discovery restart karne ke liye throttle —
+// warna pehle 'discovering' flag hamesha true reh jaata tha aur agli
+// har Scan press sirf purani cached list padhti thi, naya discovery
+// kabhi shuru hi nahi hota tha (isliye paas wale devices bhi nahi milte the).
+let lastDiscoveryCallAt = 0;
+const MIN_DISCOVERY_INTERVAL_MS = 3500;
+
 let peersSubscription = null;
 let connectionSubscription = null;
 
@@ -151,6 +158,14 @@ export const subscribeToConnectionInfo = (callback) => {
 
 /* ============================================================
    DISCOVERY
+
+   FIX: pehle jab tak `discovering` true tha, ye function kabhi dobara
+   startDiscoveringPeers() call hi nahi karta tha — sirf purani cached
+   getAvailablePeers() list return karta tha. Android ka native discovery
+   khud ~30s baad ruk jaata hai, isliye pehli scan ke baad koi naya
+   (bilkul paas wala) device kabhi nahi milta tha, chahe kitni baar
+   "Scan" dabao. Ab har call par (max har 3.5s me ek baar) native
+   discovery ko dobara zinda (restart) kiya jaata hai.
 ============================================================ */
 
 export const discoverDevices = async () => {
@@ -158,19 +173,18 @@ export const discoverDevices = async () => {
         const ready = await initWiFiDirect();
         if (!ready) return false;
 
-        if (discovering) {
+        const now = Date.now();
+        if (now - lastDiscoveryCallAt > MIN_DISCOVERY_INTERVAL_MS) {
+            lastDiscoveryCallAt = now;
             try {
-                const result = await getAvailablePeers();
-                return result?.devices || [];
-            } catch {
-                return true;
+                await startDiscoveringPeers();
+            } catch (error) {
+                // Android kabhi kabhi "System is busy" jaisi error deta hai agar
+                // discovery already chal rahi ho — usko ignore karo, harmless hai.
             }
+            discovering = true;
+            await sleep(500);
         }
-
-        await startDiscoveringPeers();
-        discovering = true;
-
-        await sleep(500);
 
         try {
             const result = await getAvailablePeers();

@@ -1,1070 +1,1136 @@
 import { Feather } from "@expo/vector-icons";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ActivityIndicator,
+  Alert,
   Animated,
+  Dimensions,
   Easing,
   FlatList,
-  Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   ToastAndroid,
-  UIManager,
+  TouchableOpacity,
   View,
 } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 import { subscribeOnPeersUpdates } from "react-native-wifi-p2p";
+
+import {
+  cancelFriendRequest,
+  connectAndRequestFriend,
+  flushOutbox,
+  getCachedPeerName,
+  primePeerNameCache,
+  respondToFriendRequest,
+  startChatConnection,
+  subscribeToPeerIdentity,
+  unfriendUser,
+} from "../services/socketService";
 
 import {
   discoverDevices,
   getNearbyDevices,
   initWiFiDirect,
   requestWifiPermissions,
+  stopDiscovery,
 } from "../services/wifiService";
-
-import {
-  connectAndRequestFriend,
-  flushOutbox,
-  startChatConnection,
-} from "../services/socketService";
 
 import { useChatStore } from "../store/useChatStore";
 import { useContactStore } from "../store/useContactStore";
 
-if (
-  Platform.OS === "android" &&
-  UIManager.setLayoutAnimationEnabledExperimental
-) {
-  UIManager.setLayoutAnimationEnabledExperimental(true);
-}
-
-const STATUS_META = {
-  online: {
-    color: "#22C55E",
-    label: "Online",
-  },
-
-  offline: {
-    color: "#F59E0B",
-    label: "Nearby • Offline",
-  },
-
-  out_of_range: {
-    color: "#94A3B8",
-    label: "Out of range",
-  },
-};
+const { width } = Dimensions.get("window");
 
 const HomeScreen = ({ navigation }) => {
-  const [devices, setDevices] = useState([]);
+  const [activeTabIndex, setActiveTabIndex] = useState(0);
+  const [reqTab, setReqTab] = useState("received");
+  const [chatTab, setChatTab] = useState("friends");
 
-  const [isScanning, setIsScanning] = useState(false);
-
-  const [requestingAddress, setRequestingAddress] = useState(null);
+  const scrollViewRef = useRef(null);
+  const slideAnim = useRef(new Animated.Value(0)).current;
+  const radarPulse = useRef(new Animated.Value(0)).current;
+  const radarRotate = useRef(new Animated.Value(0)).current;
 
   const contacts = useContactStore((s) => s.contacts);
-
   const pendingRequests = useContactStore((s) => s.pendingRequests);
-
   const sentRequests = useContactStore((s) => s.sentRequests);
-
+  const rejectedRequests = useContactStore((s) => s.rejectedRequests);
   const loadContacts = useContactStore((s) => s.loadContacts);
-
   const syncPresenceFromScan = useContactStore((s) => s.syncPresenceFromScan);
-
-  /* ============================================================
-     GROUPS
-  ============================================================ */
+  const deleteRejectedRequest = useContactStore((s) => s.deleteRejectedRequest);
 
   const conversations = useChatStore((s) => s.conversations);
-
   const loadMessages = useChatStore((s) => s.loadMessages);
 
-  const groups = Object.values(conversations)
-    .filter((conversation) => conversation?.type === "group")
-    .sort(
-      (a, b) =>
-        (b?.messages?.[b.messages.length - 1]?.createdAt || 0) -
-        (a?.messages?.[a.messages.length - 1]?.createdAt || 0),
-    );
+  const totalUnread = Object.values(conversations).reduce(
+    (total, convo) => total + Number(convo?.unreadCount || 0),
+    0,
+  );
+  const groups = Object.values(conversations).filter(
+    (c) => c?.type === "group",
+  );
 
-  const pulseAnim = useRef(new Animated.Value(1)).current;
-
-  const pulseLoopRef = useRef(null);
-
-  /* ============================================================
-     SETUP
-  ============================================================ */
+  const [devices, setDevices] = useState([]);
+  const [isScanning, setIsScanning] = useState(false);
+  const [requestingAddress, setRequestingAddress] = useState(null);
+  const [peerNames, setPeerNames] = useState({});
+  const [localSent, setLocalSent] = useState(new Set());
+  const [optimisticSent, setOptimisticSent] = useState([]);
+  // NAYA: Bluetooth jaisa auto-scan toggle — Discover tab khulte hi ye true
+  // hota hai, isse background me khud discovery chalti rehti hai.
+  const [autoScanEnabled, setAutoScanEnabled] = useState(true);
+  const autoScanTimerRef = useRef(null);
 
   useEffect(() => {
     let mounted = true;
-    let peerSubscription = null;
+    let peerSub = null;
+    let unsubscribeIdentity = null;
 
     const setup = async () => {
-      try {
-        /* IMPORTANT:
-           Load groups/chats from AsyncStorage first.
-        */
+      if (typeof loadMessages === "function") await loadMessages();
+      if (typeof loadContacts === "function") await loadContacts();
 
-        await loadMessages();
-        await loadContacts();
+      const cached = await primePeerNameCache();
+      if (mounted) setPeerNames((prev) => ({ ...cached, ...prev }));
 
-        const permission = await requestWifiPermissions();
+      const permission = await requestWifiPermissions();
+      if (!permission) return;
 
-        if (!permission) return;
+      const initialized = await initWiFiDirect();
+      if (!initialized) return;
 
-        const initialized = await initWiFiDirect();
+      if (typeof startChatConnection === "function")
+        await startChatConnection();
 
-        if (!initialized || !mounted) {
-          return;
-        }
+      peerSub = subscribeOnPeersUpdates(({ devices: found }) => {
+        if (!mounted) return;
+        const safe = Array.isArray(found) ? found : [];
+        setDevices(safe);
+        if (typeof syncPresenceFromScan === "function")
+          syncPresenceFromScan(safe);
+      });
 
-        peerSubscription = subscribeOnPeersUpdates(({ devices: found }) => {
-          if (!mounted) return;
-
-          const safeDevices = Array.isArray(found) ? found : [];
-
-          setDevices(safeDevices);
-
-          setIsScanning(false);
-
-          syncPresenceFromScan(safeDevices);
-        });
-      } catch (error) {
-        console.error("Home setup error:", error);
-
-        setIsScanning(false);
-      }
+      unsubscribeIdentity = subscribeToPeerIdentity((data) => {
+        if (!mounted || !data?.deviceAddress || !data?.name) return;
+        setPeerNames((prev) => ({ ...prev, [data.deviceAddress]: data.name }));
+      });
     };
 
     setup();
 
     const timer = setInterval(async () => {
       if (!mounted) return;
-
-      await startChatConnection();
-      await flushOutbox();
-
+      if (typeof flushOutbox === "function") await flushOutbox();
       try {
         const nearby = await getNearbyDevices();
-
-        if (mounted) {
-          syncPresenceFromScan(nearby);
+        if (mounted && Array.isArray(nearby)) {
+          setDevices(nearby);
+          if (typeof syncPresenceFromScan === "function")
+            syncPresenceFromScan(nearby);
         }
       } catch {}
-    }, 6000);
+    }, 5000);
 
     return () => {
       mounted = false;
-
       clearInterval(timer);
-
-      if (pulseLoopRef.current) {
-        pulseLoopRef.current.stop();
-
-        pulseLoopRef.current = null;
-      }
-
-      if (peerSubscription) {
-        peerSubscription.remove();
-      }
+      if (peerSub) peerSub.remove();
+      if (unsubscribeIdentity) unsubscribeIdentity();
+      stopDiscovery();
     };
   }, []);
 
-  /* ============================================================
-     PULSE
-  ============================================================ */
-
-  const startPulseAnimation = () => {
-    if (pulseLoopRef.current) {
-      pulseLoopRef.current.stop();
-    }
-
-    pulseAnim.setValue(1);
-
-    pulseLoopRef.current = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulseAnim, {
-          toValue: 1.18,
-          duration: 700,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-
-        Animated.timing(pulseAnim, {
-          toValue: 1,
-          duration: 700,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-      ]),
+  // Jab koi optimistic "sent" request contact ban jaaye (accept ho jaaye),
+  // to use local optimisticSent list se hata do taaki stale card na dikhe.
+  useEffect(() => {
+    if (!optimisticSent.length) return;
+    const stillPending = optimisticSent.filter(
+      (opt) => !contacts.some((c) => c.deviceAddress === opt.deviceAddress),
     );
-
-    pulseLoopRef.current.start();
-  };
-
-  const stopPulseAnimation = () => {
-    if (pulseLoopRef.current) {
-      pulseLoopRef.current.stop();
-      pulseLoopRef.current = null;
+    if (stillPending.length !== optimisticSent.length) {
+      setOptimisticSent(stillPending);
     }
+  }, [contacts, optimisticSent]);
 
-    Animated.timing(pulseAnim, {
-      toValue: 1,
-      duration: 150,
-      useNativeDriver: true,
-    }).start();
-  };
-
-  /* ============================================================
-     SCAN
-  ============================================================ */
-
-  const handleScan = async () => {
-    if (isScanning || requestingAddress) {
+  // NAYA: Bluetooth ki tarah auto-scan — Discover tab active hote hi (aur
+  // autoScanEnabled true hone tak) khud-ba-khud har ~4s me discovery
+  // dobara chalti hai, koi button dabane ki zarurat nahi. Tab se hatte
+  // hi ya pause karne par ye ruk jaata hai (battery bachane ke liye).
+  useEffect(() => {
+    if (activeTabIndex !== 1 || !autoScanEnabled) {
+      setIsScanning(false);
+      if (autoScanTimerRef.current) {
+        clearInterval(autoScanTimerRef.current);
+        autoScanTimerRef.current = null;
+      }
       return;
     }
 
+    let cancelled = false;
     setIsScanning(true);
-    setDevices([]);
+    startRadarAnimations();
 
-    startPulseAnimation();
+    const runDiscovery = async () => {
+      try {
+        const result = await discoverDevices();
+        if (!cancelled && Array.isArray(result)) {
+          setDevices(result);
+          if (typeof syncPresenceFromScan === "function")
+            syncPresenceFromScan(result);
+        }
+      } catch {}
+    };
 
-    try {
-      const result = await discoverDevices();
+    runDiscovery();
+    autoScanTimerRef.current = setInterval(runDiscovery, 4000);
 
-      if (!result) {
-        setIsScanning(false);
-        stopPulseAnimation();
-
-        ToastAndroid.show("Unable to scan nearby devices", ToastAndroid.SHORT);
+    return () => {
+      cancelled = true;
+      if (autoScanTimerRef.current) {
+        clearInterval(autoScanTimerRef.current);
+        autoScanTimerRef.current = null;
       }
-    } catch (error) {
-      console.error("Scan error:", error);
+    };
+  }, [activeTabIndex, autoScanEnabled]);
 
-      setIsScanning(false);
-      stopPulseAnimation();
-
-      ToastAndroid.show("Scanning failed", ToastAndroid.SHORT);
-    }
+  const startRadarAnimations = () => {
+    radarPulse.setValue(0);
+    radarRotate.setValue(0);
+    Animated.loop(
+      Animated.timing(radarPulse, {
+        toValue: 1,
+        duration: 2500,
+        easing: Easing.out(Easing.ease),
+        useNativeDriver: true,
+      }),
+    ).start();
+    Animated.loop(
+      Animated.timing(radarRotate, {
+        toValue: 1,
+        duration: 4000,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      }),
+    ).start();
   };
 
-  useEffect(() => {
-    if (!isScanning) {
-      stopPulseAnimation();
-    }
-  }, [isScanning]);
+  // Manual pause/resume — auto-scan already chalti rehti hai Discover tab
+  // khulte hi, ye button sirf battery bachane ke liye rok/chalu karne ka option deta hai.
+  const handleStopScan = async () => {
+    await stopDiscovery();
+    setAutoScanEnabled(false);
+  };
 
-  /* ============================================================
-     FRIEND
-  ============================================================ */
+  const handleResumeScan = () => {
+    setAutoScanEnabled(true);
+  };
+
+  const isRequestSent = useCallback(
+    (address) => {
+      const clean = String(address || "").trim();
+      return (
+        sentRequests.some((r) => r.deviceAddress === clean) ||
+        localSent.has(clean)
+      );
+    },
+    [sentRequests, localSent],
+  );
+
+  const visibleDevices = devices.filter((device) => {
+    const address = String(device?.deviceAddress || "").trim();
+    if (!address) return false;
+    const isContact = contacts.some(
+      (c) => String(c.deviceAddress || "").trim() === address,
+    );
+    return !isContact;
+  });
 
   const handleAddFriend = async (device) => {
     const address = String(device?.deviceAddress || "").trim();
-
-    const name = device?.deviceName || device?.name || "Nearby Device";
-
-    if (!address) {
-      ToastAndroid.show("Device address not available", ToastAndroid.SHORT);
-      return;
-    }
-
-    if (requestingAddress) return;
-
+    if (!address) return;
     setRequestingAddress(address);
-
-    ToastAndroid.show(`Requesting ${name}...`, ToastAndroid.SHORT);
 
     try {
       const ok = await connectAndRequestFriend(address);
-
       if (ok) {
-        ToastAndroid.show("Friend request sent", ToastAndroid.SHORT);
+        setLocalSent((prev) => new Set(prev).add(address));
+        const deviceRealName =
+          peerNames[address] ||
+          getCachedPeerName(address) ||
+          device.deviceName ||
+          device.name ||
+          "SafeZone User";
+        setOptimisticSent((prev) => [
+          ...prev,
+          {
+            deviceAddress: address,
+            toName: deviceRealName,
+            status: "pending",
+            optimisticId: Date.now(),
+          },
+        ]);
+        ToastAndroid.show("Friend request sent!", ToastAndroid.SHORT);
       } else {
-        ToastAndroid.show("Could not reach device", ToastAndroid.SHORT);
+        ToastAndroid.show("Unable to connect", ToastAndroid.SHORT);
       }
     } catch (error) {
-      console.error("Friend request error:", error);
-
-      ToastAndroid.show("Request failed", ToastAndroid.SHORT);
+      ToastAndroid.show("Failed to send request", ToastAndroid.SHORT);
     } finally {
       setRequestingAddress(null);
     }
   };
 
-  const alreadyKnown = useCallback(
-    (address) =>
-      contacts.some((c) => c.deviceAddress === address) ||
-      sentRequests.some((r) => r.deviceAddress === address),
-    [contacts, sentRequests],
-  );
-
-  /* ============================================================
-     DEVICE CARD
-  ============================================================ */
-
-  const renderDevice = ({ item }) => {
-    const address = String(item?.deviceAddress || "").trim();
-
-    const name = item?.deviceName || item?.name || "Unknown Device";
-
-    const isRequesting = requestingAddress === address;
-
-    const known = alreadyKnown(address);
-
-    return (
-      <Pressable
-        onPress={() => !known && handleAddFriend(item)}
-        disabled={Boolean(requestingAddress) || known}
-        android_ripple={{
-          color: "#DBEAFE",
-        }}
-        style={({ pressed }) => [
-          styles.deviceCard,
-          pressed && styles.deviceCardPressed,
-          isRequesting && styles.deviceCardConnecting,
-        ]}
-      >
-        <View style={styles.deviceIcon}>
-          {isRequesting ? (
-            <ActivityIndicator size="small" color="#2563EB" />
-          ) : (
-            <Feather name="smartphone" size={23} color="#2563EB" />
-          )}
-        </View>
-
-        <View style={styles.deviceInfo}>
-          <Text style={styles.deviceName} numberOfLines={1}>
-            {name}
-          </Text>
-
-          <Text style={styles.deviceAddress} numberOfLines={1}>
-            {address || "Address unavailable"}
-          </Text>
-
-          <View style={styles.onlineRow}>
-            <View style={styles.onlineDot} />
-
-            <Text style={styles.onlineText}>Nearby • Available</Text>
-          </View>
-        </View>
-
-        <View style={styles.connectArea}>
-          {isRequesting ? (
-            <Text style={styles.connectingText}>Sending...</Text>
-          ) : known ? (
-            <Text style={styles.knownText}>Requested</Text>
-          ) : (
-            <>
-              <Text style={styles.connectText}>Add</Text>
-
-              <Feather name="user-plus" size={19} color="#2563EB" />
-            </>
-          )}
-        </View>
-      </Pressable>
-    );
-  };
-
-  /* ============================================================
-     CONTACT
-  ============================================================ */
-
-  const renderContact = ({ item }) => {
-    const meta = STATUS_META[item.status] || STATUS_META.out_of_range;
-
-    return (
-      <Pressable
-        onPress={() =>
-          navigation.navigate("Chat", {
-            peerId: item.peerId,
-            contactName: item.deviceName,
-          })
-        }
-        android_ripple={{
-          color: "#DBEAFE",
-        }}
-        style={({ pressed }) => [
-          styles.contactCard,
-          pressed && styles.deviceCardPressed,
-        ]}
-      >
-        <View style={styles.deviceIcon}>
-          <Feather name="user" size={22} color="#2563EB" />
-        </View>
-
-        <View style={styles.deviceInfo}>
-          <Text style={styles.deviceName} numberOfLines={1}>
-            {item.deviceName}
-          </Text>
-
-          <View style={styles.onlineRow}>
-            <View
-              style={[
-                styles.onlineDot,
-                {
-                  backgroundColor: meta.color,
-                },
-              ]}
-            />
-
-            <Text
-              style={[
-                styles.onlineText,
-                {
-                  color: meta.color,
-                },
-              ]}
-            >
-              {meta.label}
-            </Text>
-          </View>
-        </View>
-
-        <Feather name="chevron-right" size={20} color="#94A3B8" />
-      </Pressable>
-    );
-  };
-
-  /* ============================================================
-     GROUP CARD
-  ============================================================ */
-
-  const renderGroup = ({ item }) => {
-    const lastMessage = item?.messages?.[item.messages.length - 1];
-
-    const memberCount = Array.isArray(item.memberIds)
-      ? item.memberIds.length
-      : 0;
-
-    return (
-      <Pressable
-        onPress={() =>
-          navigation.navigate("GroupChat", {
-            groupId: item.id,
-            groupName: item.name || "Group",
-          })
-        }
-        android_ripple={{
-          color: "#DCFCE7",
-        }}
-        style={({ pressed }) => [
-          styles.groupCard,
-          pressed && styles.groupCardPressed,
-        ]}
-      >
-        <View style={styles.groupIcon}>
-          <Feather name="users" size={22} color="#15803D" />
-        </View>
-
-        <View style={styles.groupInfo}>
-          <Text style={styles.groupName} numberOfLines={1}>
-            {item.name || "Group"}
-          </Text>
-
-          <Text style={styles.groupPreview} numberOfLines={1}>
-            {lastMessage?.text || `${memberCount} members`}
-          </Text>
-        </View>
-
-        <Feather name="chevron-right" size={20} color="#94A3B8" />
-      </Pressable>
-    );
-  };
-
-  /* ============================================================
-     EMPTY
-  ============================================================ */
-
-  const renderEmpty = () => {
-    if (isScanning) {
-      return (
-        <View style={styles.emptyBox}>
-          <ActivityIndicator size="small" color="#2563EB" />
-
-          <Text style={styles.emptyTitle}>Searching nearby...</Text>
-
-          <Text style={styles.emptyText}>
-            Keep WiFi Direct enabled on both phones.
-          </Text>
-        </View>
+  const handleCancelRequest = async (item) => {
+    try {
+      if (typeof cancelFriendRequest === "function") {
+        await cancelFriendRequest(item.requestId || item.deviceAddress);
+      }
+      setOptimisticSent((prev) =>
+        prev.filter((r) => r.deviceAddress !== item.deviceAddress),
       );
+      setLocalSent((prev) => {
+        const newSet = new Set(prev);
+        newSet.delete(item.deviceAddress);
+        return newSet;
+      });
+      ToastAndroid.show("Request cancelled", ToastAndroid.SHORT);
+    } catch (error) {
+      ToastAndroid.show("Failed to cancel", ToastAndroid.SHORT);
     }
+  };
 
-    return (
-      <View style={styles.emptyBox}>
-        <View style={styles.emptyIcon}>
-          <Feather name="smartphone" size={25} color="#64748B" />
-        </View>
-
-        <Text style={styles.emptyTitle}>No nearby devices</Text>
-
-        <Text style={styles.emptyText}>
-          Tap Scan and keep both phones nearby.
-        </Text>
-      </View>
+  const handleUnfriend = (peerId, contactName, deviceAddress) => {
+    Alert.alert(
+      "Unfriend User",
+      `Are you sure you want to unfriend ${contactName}?`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Unfriend",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              if (typeof unfriendUser === "function") {
+                await unfriendUser(peerId, deviceAddress, contactName);
+                ToastAndroid.show("User unfriended", ToastAndroid.SHORT);
+              }
+            } catch (error) {
+              ToastAndroid.show("Failed to unfriend", ToastAndroid.SHORT);
+            }
+          },
+        },
+      ],
     );
   };
 
-  /* ============================================================
-     UI
-  ============================================================ */
+  const handleDeleteRejected = (item) => {
+    const label = item.fromName || item.toName || "this request";
+    Alert.alert(
+      "Delete Permanently",
+      `Remove ${label} from the rejected list? This cannot be undone.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              if (typeof deleteRejectedRequest === "function") {
+                await deleteRejectedRequest(
+                  item.requestId ||
+                    item.toPeerId ||
+                    item.fromPeerId ||
+                    item.deviceAddress,
+                );
+              }
+              ToastAndroid.show("Deleted", ToastAndroid.SHORT);
+            } catch (error) {
+              ToastAndroid.show("Failed to delete", ToastAndroid.SHORT);
+            }
+          },
+        },
+      ],
+    );
+  };
+
+  const handleTabPress = (index) => {
+    setActiveTabIndex(index);
+    scrollViewRef.current?.scrollTo({ x: index * width, animated: true });
+  };
+
+  const onMomentumScrollEnd = (e) => {
+    const newIndex = Math.round(e.nativeEvent.contentOffset.x / width);
+    setActiveTabIndex(newIndex);
+  };
+
+  useEffect(() => {
+    Animated.spring(slideAnim, {
+      toValue: activeTabIndex * (width / 3),
+      useNativeDriver: true,
+      bounciness: 4,
+    }).start();
+  }, [activeTabIndex]);
+
+  const spin = radarRotate.interpolate({
+    inputRange: [0, 1],
+    outputRange: ["0deg", "360deg"],
+  });
+
+  const displaySentRequests = [
+    ...optimisticSent.filter(
+      (opt) =>
+        !sentRequests.some((real) => real.deviceAddress === opt.deviceAddress),
+    ),
+    ...sentRequests,
+  ];
 
   return (
-    <View style={styles.container}>
+    <SafeAreaView style={styles.container} edges={["top"]}>
       <View style={styles.header}>
-        <View style={styles.logoCircle}>
-          <Feather name="shield" size={27} color="#FFFFFF" />
-        </View>
-
-        <Text style={styles.title}>SafeZone</Text>
-
-        <Text style={styles.subtitle}>Secure Offline Network</Text>
+        <TouchableOpacity
+          onPress={() => navigation.navigate("Profile")}
+          style={styles.profileBtn}
+        >
+          <Feather name="user" size={20} color="#3B82F6" />
+        </TouchableOpacity>
+        <Text style={styles.logoText}>SafeZone</Text>
       </View>
 
-      {pendingRequests.length > 0 && (
-        <Pressable
-          style={styles.requestsBanner}
-          onPress={() => navigation.navigate("Requests")}
-        >
-          <Feather name="user-plus" size={16} color="#2563EB" />
-
-          <Text style={styles.requestsBannerText}>
-            {pendingRequests.length} friend request
-            {pendingRequests.length > 1 ? "s" : ""} waiting
-          </Text>
-
-          <Feather name="chevron-right" size={18} color="#2563EB" />
-        </Pressable>
-      )}
-
-      {contacts.length > 0 && (
-        <Pressable
-          style={styles.groupBanner}
-          onPress={() => navigation.navigate("GroupCreate")}
-        >
-          <Feather name="users" size={16} color="#15803D" />
-
-          <Text style={styles.groupBannerText}>Start a group chat</Text>
-
-          <Feather name="chevron-right" size={18} color="#15803D" />
-        </Pressable>
-      )}
-
-      {/* ========================================================
-          GROUP LIST
-      ======================================================== */}
-
-      {groups.length > 0 && (
-        <View style={styles.groupSection}>
-          <View style={styles.listHeaderRow}>
-            <Text style={styles.listTitle}>Your Groups</Text>
-
-            <Text style={styles.groupCount}>{groups.length}</Text>
-          </View>
-
-          <FlatList
-            data={groups}
-            keyExtractor={(item) => String(item.id)}
-            renderItem={renderGroup}
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{
-              paddingRight: 18,
-            }}
-          />
-        </View>
-      )}
-
-      {/* ========================================================
-          SCAN
-      ======================================================== */}
-
-      <View style={styles.scanSection}>
+      <View style={styles.tabBar}>
+        {["Chats", "Discover", "Requests"].map((tab, idx) => (
+          <TouchableOpacity
+            key={tab}
+            style={styles.tabItem}
+            onPress={() => handleTabPress(idx)}
+          >
+            <View style={styles.tabLabelRow}>
+              <Text
+                style={[
+                  styles.tabText,
+                  activeTabIndex === idx && styles.tabTextActive,
+                ]}
+              >
+                {tab}
+              </Text>
+              {tab === "Requests" && pendingRequests.length > 0 && (
+                <View style={styles.tabBadge}>
+                  <Text style={styles.tabBadgeText}>
+                    {pendingRequests.length > 99
+                      ? "99+"
+                      : pendingRequests.length}
+                  </Text>
+                </View>
+              )}
+              {tab === "Chats" && totalUnread > 0 && (
+                <View style={styles.tabBadge}>
+                  <Text style={styles.tabBadgeText}>
+                    {totalUnread > 99 ? "99+" : totalUnread}
+                  </Text>
+                </View>
+              )}
+            </View>
+          </TouchableOpacity>
+        ))}
         <Animated.View
           style={[
-            styles.scanOuter,
-            {
-              transform: [
-                {
-                  scale: isScanning ? pulseAnim : 1,
-                },
-              ],
-            },
+            styles.tabIndicator,
+            { transform: [{ translateX: slideAnim }] },
           ]}
-        >
-          <Pressable
-            onPress={handleScan}
-            disabled={isScanning || Boolean(requestingAddress)}
-            android_ripple={{
-              color: "#1D4ED8",
-            }}
-            style={({ pressed }) => [
-              styles.scanButton,
-              pressed && styles.scanButtonPressed,
-            ]}
-          >
-            {isScanning ? (
-              <ActivityIndicator size="large" color="#FFFFFF" />
-            ) : (
-              <Feather name="radio" size={31} color="#FFFFFF" />
-            )}
-          </Pressable>
-        </Animated.View>
-
-        <Text style={styles.scanTitle}>
-          {isScanning ? "Scanning nearby devices" : "Scan for nearby phones"}
-        </Text>
-
-        <Text style={styles.scanSubtitle}>
-          Both phones should have WiFi Direct enabled
-        </Text>
+        />
       </View>
 
-      {/* ========================================================
-          NEARBY
-      ======================================================== */}
+      <ScrollView
+        ref={scrollViewRef}
+        horizontal
+        pagingEnabled
+        showsHorizontalScrollIndicator={false}
+        onMomentumScrollEnd={onMomentumScrollEnd}
+      >
+        {/* TAB 1: CHATS */}
+        <View style={{ width }}>
+          <View style={styles.subTabs}>
+            <Pressable
+              style={[
+                styles.subTab,
+                chatTab === "friends" && styles.subTabActive,
+              ]}
+              onPress={() => setChatTab("friends")}
+            >
+              <Text
+                style={[
+                  styles.subTabText,
+                  chatTab === "friends" && styles.subTabTextActive,
+                ]}
+              >
+                FRIENDS
+              </Text>
+            </Pressable>
+            <Pressable
+              style={[
+                styles.subTab,
+                chatTab === "groups" && styles.subTabActive,
+              ]}
+              onPress={() => setChatTab("groups")}
+            >
+              <Text
+                style={[
+                  styles.subTabText,
+                  chatTab === "groups" && styles.subTabTextActive,
+                ]}
+              >
+                GROUPS
+              </Text>
+            </Pressable>
+          </View>
 
-      {devices.length > 0 && (
-        <View style={styles.listSection}>
-          <Text style={styles.listTitle}>Nearby</Text>
-
-          <FlatList
-            data={devices}
-            keyExtractor={(item, index) => String(item?.deviceAddress || index)}
-            renderItem={renderDevice}
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={{
-              paddingBottom: 6,
-            }}
-          />
-        </View>
-      )}
-
-      {/* ========================================================
-          CONTACTS
-      ======================================================== */}
-
-      <View style={styles.listSection}>
-        <View style={styles.listHeaderRow}>
-          <Text style={styles.listTitle}>Your Contacts</Text>
-
-          {contacts.some((c) => c.status === "online") && (
-            <View style={styles.foundBadge}>
-              <View style={styles.badgeDot} />
-
-              <Text style={styles.foundBadgeText}>Someone's online</Text>
+          {chatTab === "friends" ? (
+            <FlatList
+              data={contacts}
+              keyExtractor={(item) => item.peerId}
+              contentContainerStyle={{ padding: 16 }}
+              ListEmptyComponent={
+                <View style={styles.emptyBox}>
+                  <Feather name="users" size={30} color="#94A3B8" />
+                  <Text style={styles.emptyText}>No friends added yet</Text>
+                </View>
+              }
+              renderItem={({ item }) => {
+                const unread = Number(
+                  conversations[item.peerId]?.unreadCount || 0,
+                );
+                const contactName =
+                  item.deviceName || item.name || "SafeZone User";
+                return (
+                  <Pressable
+                    style={styles.card}
+                    onPress={() =>
+                      navigation.navigate("Chat", {
+                        peerId: item.peerId,
+                        contactName,
+                      })
+                    }
+                    onLongPress={() =>
+                      handleUnfriend(
+                        item.peerId,
+                        contactName,
+                        item.deviceAddress,
+                      )
+                    }
+                  >
+                    <View style={styles.iconBg}>
+                      <Feather name="user" size={20} color="#3B82F6" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <View style={styles.nameRow}>
+                        <Text style={styles.cardTitle} numberOfLines={1}>
+                          {contactName}
+                        </Text>
+                        {unread > 0 && (
+                          <View style={styles.unreadBadge}>
+                            <Text style={styles.unreadBadgeText}>
+                              {unread > 99 ? "99+" : unread}
+                            </Text>
+                          </View>
+                        )}
+                      </View>
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          marginTop: 2,
+                          color:
+                            item.status === "online"
+                              ? "#22C55E"
+                              : item.status === "offline"
+                                ? "#F59E0B"
+                                : "#94A3B8",
+                        }}
+                      >
+                        {item.status === "online"
+                          ? "● Online"
+                          : item.status === "offline"
+                            ? "○ Nearby (offline)"
+                            : "○ Out of range"}
+                      </Text>
+                    </View>
+                    <Feather name="chevron-right" size={19} color="#94A3B8" />
+                  </Pressable>
+                );
+              }}
+            />
+          ) : (
+            <View style={{ padding: 16, flex: 1 }}>
+              <TouchableOpacity
+                style={styles.createGroupBtn}
+                onPress={() => navigation.navigate("GroupCreate")}
+              >
+                <Feather
+                  name="users"
+                  size={18}
+                  color="#fff"
+                  style={{ marginRight: 8 }}
+                />
+                <Text
+                  style={{ color: "#fff", fontWeight: "bold", fontSize: 16 }}
+                >
+                  + Create Group
+                </Text>
+              </TouchableOpacity>
+              <FlatList
+                data={groups}
+                keyExtractor={(item) => item.id}
+                renderItem={({ item }) => {
+                  const groupUnread = Number(
+                    conversations[item.id]?.unreadCount || 0,
+                  );
+                  return (
+                    <Pressable
+                      style={styles.card}
+                      onPress={() =>
+                        navigation.navigate("GroupChat", {
+                          groupId: item.id,
+                          groupName: item.name,
+                        })
+                      }
+                    >
+                      <View
+                        style={[styles.iconBg, { backgroundColor: "#D1FAE5" }]}
+                      >
+                        <Feather name="users" size={20} color="#10B981" />
+                        {groupUnread > 0 && <View style={styles.greenDot} />}
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <View style={styles.nameRow}>
+                          <Text style={styles.cardTitle}>{item.name}</Text>
+                          {groupUnread > 0 && (
+                            <View style={styles.unreadBadge}>
+                              <Text style={styles.unreadBadgeText}>
+                                {groupUnread}
+                              </Text>
+                            </View>
+                          )}
+                        </View>
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            color: "#64748B",
+                            marginTop: 2,
+                          }}
+                        >
+                          Secure mesh group
+                        </Text>
+                      </View>
+                      <Feather name="chevron-right" size={20} color="#94A3B8" />
+                    </Pressable>
+                  );
+                }}
+              />
             </View>
           )}
         </View>
 
-        <FlatList
-          data={contacts}
-          keyExtractor={(item) => item.peerId}
-          renderItem={renderContact}
-          ListEmptyComponent={renderEmpty}
-          showsVerticalScrollIndicator={false}
-          contentContainerStyle={[
-            styles.listContent,
-            contacts.length === 0 && styles.listEmptyContent,
-          ]}
-        />
-      </View>
-    </View>
+        {/* TAB 2: DISCOVER */}
+        <View style={{ width }}>
+          <View style={styles.scanSection}>
+            {isScanning ? (
+              <View style={styles.radarContainer}>
+                <Animated.View
+                  style={[
+                    styles.radarPulseRing,
+                    {
+                      transform: [
+                        {
+                          scale: radarPulse.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [0.5, 2.2],
+                          }),
+                        },
+                      ],
+                      opacity: radarPulse.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [0.8, 0],
+                      }),
+                    },
+                  ]}
+                />
+                <View style={styles.radarCore}>
+                  <Animated.View
+                    style={[
+                      styles.radarSweep,
+                      { transform: [{ rotate: spin }] },
+                    ]}
+                  />
+                  <TouchableOpacity
+                    style={styles.stopBtn}
+                    onPress={handleStopScan}
+                  >
+                    <Feather name="square" size={18} color="#fff" />
+                  </TouchableOpacity>
+                </View>
+                <Text style={styles.scanningText}>
+                  Auto-searching nearby devices...
+                </Text>
+              </View>
+            ) : (
+              <TouchableOpacity
+                style={styles.scanBtn}
+                onPress={handleResumeScan}
+              >
+                <Feather
+                  name="wifi"
+                  size={18}
+                  color="#fff"
+                  style={{ marginRight: 8 }}
+                />
+                <Text
+                  style={{ color: "#fff", fontWeight: "bold", fontSize: 15 }}
+                >
+                  Resume Auto-Scan
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+          <FlatList
+            data={visibleDevices}
+            keyExtractor={(item, idx) => item.deviceAddress || idx.toString()}
+            renderItem={({ item }) => {
+              const requestAlreadySent = isRequestSent(item.deviceAddress);
+              const isSendingCurrently =
+                requestingAddress === item.deviceAddress;
+              return (
+                <View style={styles.card}>
+                  <View style={styles.iconBg}>
+                    <Feather name="smartphone" size={20} color="#3B82F6" />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.cardTitle} numberOfLines={1}>
+                      {peerNames[item.deviceAddress] ||
+                        getCachedPeerName(item.deviceAddress) ||
+                        item.deviceName ||
+                        item.name ||
+                        "Nearby User"}
+                    </Text>
+                    <Text
+                      style={{ fontSize: 11, color: "#64748B", marginTop: 2 }}
+                    >
+                      Available for connection
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={[
+                      styles.addBtn,
+                      requestAlreadySent && { backgroundColor: "#10B981" },
+                      isSendingCurrently && { opacity: 0.6 },
+                    ]}
+                    disabled={isSendingCurrently || requestAlreadySent}
+                    onPress={() => handleAddFriend(item)}
+                  >
+                    <Text
+                      style={{
+                        color: "#fff",
+                        fontSize: 13,
+                        fontWeight: "bold",
+                      }}
+                    >
+                      {requestAlreadySent
+                        ? "✓ Requested"
+                        : isSendingCurrently
+                          ? "Sending..."
+                          : "Add Friend"}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              );
+            }}
+            contentContainerStyle={{ padding: 16 }}
+          />
+        </View>
+
+        {/* TAB 3: REQUESTS */}
+        <View style={{ width }}>
+          <View style={styles.subTabs}>
+            {["received", "sent", "rejected"].map((tab) => (
+              <Pressable
+                key={tab}
+                style={[styles.subTab, reqTab === tab && styles.subTabActive]}
+                onPress={() => setReqTab(tab)}
+              >
+                <Text
+                  style={[
+                    styles.subTabText,
+                    reqTab === tab && styles.subTabTextActive,
+                  ]}
+                >
+                  {tab.toUpperCase()}
+                </Text>
+                {tab === "received" && pendingRequests.length > 0 && (
+                  <View style={styles.smallCount}>
+                    <Text style={styles.smallCountText}>
+                      {pendingRequests.length}
+                    </Text>
+                  </View>
+                )}
+              </Pressable>
+            ))}
+          </View>
+          <FlatList
+            data={
+              reqTab === "received"
+                ? pendingRequests
+                : reqTab === "sent"
+                  ? displaySentRequests
+                  : rejectedRequests
+            }
+            keyExtractor={(i, idx) =>
+              i.requestId || i.optimisticId || i.toPeerId || idx.toString()
+            }
+            ListEmptyComponent={
+              <View style={styles.emptyBox}>
+                <Feather name="inbox" size={30} color="#94A3B8" />
+                <Text style={styles.emptyText}>No {reqTab} requests found</Text>
+              </View>
+            }
+            renderItem={({ item }) => {
+              const alreadyResent =
+                sentRequests.some(
+                  (r) => r.deviceAddress === item.deviceAddress,
+                ) || localSent.has(item.deviceAddress);
+              return (
+                <View style={styles.card}>
+                  <View style={styles.iconBg}>
+                    <Feather name="user-plus" size={20} color="#3B82F6" />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.cardTitle}>
+                      {item.fromName || item.toName || "SafeZone User"}
+                    </Text>
+                    <Text
+                      style={{ fontSize: 11, color: "#64748B", marginTop: 2 }}
+                    >
+                      {reqTab === "received"
+                        ? "Wants to connect with you"
+                        : reqTab === "sent"
+                          ? "Request sent — waiting for response"
+                          : "You rejected this request"}
+                    </Text>
+                  </View>
+
+                  {reqTab === "received" && (
+                    <View style={{ flexDirection: "row" }}>
+                      <TouchableOpacity
+                        style={styles.reqBtnY}
+                        onPress={() => {
+                          if (typeof respondToFriendRequest === "function")
+                            respondToFriendRequest(item.requestId, true);
+                        }}
+                      >
+                        <Feather name="check" color="#fff" size={16} />
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.reqBtnN}
+                        onPress={() => {
+                          if (typeof respondToFriendRequest === "function")
+                            respondToFriendRequest(item.requestId, false);
+                        }}
+                      >
+                        <Feather name="x" color="#fff" size={16} />
+                      </TouchableOpacity>
+                    </View>
+                  )}
+
+                  {reqTab === "sent" && (
+                    <TouchableOpacity
+                      style={[styles.reqBtnN, { backgroundColor: "#94A3B8" }]}
+                      onPress={() => handleCancelRequest(item)}
+                    >
+                      <Feather name="x" color="#fff" size={16} />
+                    </TouchableOpacity>
+                  )}
+
+                  {reqTab === "rejected" && (
+                    <View
+                      style={{ flexDirection: "row", alignItems: "center" }}
+                    >
+                      {!alreadyResent && (
+                        <TouchableOpacity
+                          style={styles.reqBtnY}
+                          disabled={requestingAddress === item.deviceAddress}
+                          onPress={() =>
+                            handleAddFriend({
+                              deviceAddress: item.deviceAddress,
+                            })
+                          }
+                        >
+                          <Feather
+                            name={
+                              requestingAddress === item.deviceAddress
+                                ? "clock"
+                                : "user-plus"
+                            }
+                            color="#fff"
+                            size={16}
+                          />
+                        </TouchableOpacity>
+                      )}
+                      <TouchableOpacity
+                        style={[styles.reqBtnN, { backgroundColor: "#94A3B8" }]}
+                        onPress={() => handleDeleteRejected(item)}
+                      >
+                        <Feather name="trash-2" color="#fff" size={16} />
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                </View>
+              );
+            }}
+            contentContainerStyle={{ padding: 16 }}
+          />
+        </View>
+      </ScrollView>
+    </SafeAreaView>
   );
 };
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: "#F8FAFC",
-  },
-
+  container: { flex: 1, backgroundColor: "#F8FAFC" },
   header: {
+    flexDirection: "row",
+    justifyContent: "space-between",
     alignItems: "center",
-    paddingTop: 42,
-    paddingBottom: 10,
+    paddingHorizontal: 20,
+    paddingVertical: 16,
+    backgroundColor: "#FFFFFF",
+    borderBottomWidth: 1,
+    borderColor: "#E2E8F0",
   },
-
-  logoCircle: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
-    backgroundColor: "#2563EB",
+  logoText: { fontSize: 22, fontWeight: "900", color: "#0F172A" },
+  profileBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: "#F1F5F9",
     alignItems: "center",
     justifyContent: "center",
-    elevation: 5,
   },
-
-  title: {
-    marginTop: 10,
-    fontSize: 27,
-    fontWeight: "800",
-    color: "#0F172A",
-  },
-
-  subtitle: {
-    marginTop: 3,
-    fontSize: 13,
-    color: "#64748B",
-  },
-
-  requestsBanner: {
+  tabBar: {
     flexDirection: "row",
+    backgroundColor: "#FFFFFF",
+    borderBottomWidth: 1,
+    borderBottomColor: "#E2E8F0",
+    position: "relative",
+  },
+  tabItem: { width: width / 3, paddingVertical: 14, alignItems: "center" },
+  tabLabelRow: { flexDirection: "row", alignItems: "center" },
+  tabText: { fontSize: 14, fontWeight: "600", color: "#64748B" },
+  tabTextActive: { color: "#3B82F6", fontWeight: "800" },
+  tabIndicator: {
+    position: "absolute",
+    bottom: 0,
+    left: 0,
+    width: width / 3,
+    height: 3,
+    backgroundColor: "#3B82F6",
+    borderRadius: 3,
+  },
+  tabBadge: {
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: "#22C55E",
     alignItems: "center",
+    justifyContent: "center",
+    marginLeft: 5,
+    paddingHorizontal: 5,
+  },
+  tabBadgeText: { color: "#FFFFFF", fontSize: 10, fontWeight: "900" },
+  scanSection: {
+    padding: 16,
+    backgroundColor: "#FFFFFF",
+    borderBottomWidth: 1,
+    borderColor: "#E2E8F0",
+    alignItems: "center",
+  },
+  scanBtn: {
+    backgroundColor: "#3B82F6",
+    flexDirection: "row",
+    width: "100%",
+    height: 50,
+    borderRadius: 25,
+    alignItems: "center",
+    justifyContent: "center",
+    elevation: 3,
+  },
+  createGroupBtn: {
+    backgroundColor: "#10B981",
+    flexDirection: "row",
+    height: 50,
+    borderRadius: 25,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 16,
+    elevation: 2,
+    width: "100%",
+  },
+  radarContainer: {
+    alignItems: "center",
+    justifyContent: "center",
+    height: 120,
+    width: "100%",
+  },
+  radarPulseRing: {
+    position: "absolute",
+    width: 90,
+    height: 90,
+    borderRadius: 45,
+    borderWidth: 2,
+    borderColor: "#3B82F6",
+    backgroundColor: "rgba(59, 130, 246, 0.1)",
+  },
+  radarCore: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
     backgroundColor: "#EFF6FF",
-    marginHorizontal: 18,
-    marginTop: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: "#BFDBFE",
-  },
-
-  requestsBannerText: {
-    flex: 1,
-    marginLeft: 8,
-    fontSize: 13,
-    fontWeight: "700",
-    color: "#1D4ED8",
-  },
-
-  groupBanner: {
-    flexDirection: "row",
+    borderWidth: 1.5,
+    borderColor: "#3B82F6",
     alignItems: "center",
-    backgroundColor: "#F0FDF4",
-    marginHorizontal: 18,
-    marginTop: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: "#BBF7D0",
+    justifyContent: "center",
+    overflow: "hidden",
   },
-
-  groupBannerText: {
-    flex: 1,
-    marginLeft: 8,
-    fontSize: 13,
-    fontWeight: "700",
-    color: "#15803D",
+  radarSweep: {
+    position: "absolute",
+    width: 32,
+    height: 32,
+    borderTopRightRadius: 32,
+    backgroundColor: "rgba(59, 130, 246, 0.3)",
+    top: 0,
+    right: 0,
   },
-
-  /* GROUPS */
-
-  groupSection: {
-    paddingLeft: 18,
+  stopBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: "#EF4444",
+    alignItems: "center",
+    justifyContent: "center",
+    zIndex: 10,
+  },
+  scanningText: {
     marginTop: 10,
-    marginBottom: 4,
+    color: "#3B82F6",
+    fontWeight: "bold",
+    fontSize: 13,
   },
-
-  groupCount: {
-    fontSize: 11,
-    fontWeight: "800",
-    color: "#15803D",
-    backgroundColor: "#DCFCE7",
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-
-  groupCard: {
-    width: 210,
-    minHeight: 70,
+  card: {
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: "#FFFFFF",
+    padding: 14,
     borderRadius: 16,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    marginRight: 10,
+    marginBottom: 12,
     borderWidth: 1,
-    borderColor: "#DCFCE7",
+    borderColor: "#E2E8F0",
+    elevation: 1,
   },
-
-  groupCardPressed: {
-    backgroundColor: "#F0FDF4",
-    borderColor: "#86EFAC",
-  },
-
-  groupIcon: {
+  iconBg: {
     width: 44,
     height: 44,
-    borderRadius: 14,
-    backgroundColor: "#F0FDF4",
-    alignItems: "center",
-    justifyContent: "center",
-    marginRight: 10,
-  },
-
-  groupInfo: {
-    flex: 1,
-    minWidth: 0,
-  },
-
-  groupName: {
-    fontSize: 14,
-    fontWeight: "800",
-    color: "#1E293B",
-  },
-
-  groupPreview: {
-    fontSize: 10,
-    color: "#94A3B8",
-    marginTop: 4,
-  },
-
-  /* SCAN */
-
-  scanSection: {
-    alignItems: "center",
-    paddingTop: 10,
-    paddingBottom: 16,
-  },
-
-  scanOuter: {
-    width: 92,
-    height: 92,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-
-  scanButton: {
-    width: 76,
-    height: 76,
-    borderRadius: 38,
-    backgroundColor: "#2563EB",
-    alignItems: "center",
-    justifyContent: "center",
-    elevation: 7,
-  },
-
-  scanButtonPressed: {
-    transform: [
-      {
-        scale: 0.94,
-      },
-    ],
-    backgroundColor: "#1D4ED8",
-  },
-
-  scanTitle: {
-    marginTop: 10,
-    fontSize: 15,
-    fontWeight: "700",
-    color: "#1E293B",
-  },
-
-  scanSubtitle: {
-    marginTop: 4,
-    fontSize: 12,
-    color: "#94A3B8",
-  },
-
-  /* LIST */
-
-  listSection: {
-    flex: 1,
-    paddingHorizontal: 18,
-    marginBottom: 4,
-  },
-
-  listHeaderRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginBottom: 8,
-  },
-
-  listTitle: {
-    fontSize: 16,
-    fontWeight: "800",
-    color: "#0F172A",
-    marginBottom: 6,
-  },
-
-  foundBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 14,
-    backgroundColor: "#DCFCE7",
-  },
-
-  badgeDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-    backgroundColor: "#16A34A",
-    marginRight: 5,
-  },
-
-  foundBadgeText: {
-    fontSize: 11,
-    fontWeight: "700",
-    color: "#15803D",
-  },
-
-  listContent: {
-    paddingBottom: 24,
-  },
-
-  listEmptyContent: {
-    flexGrow: 1,
-  },
-
-  deviceCard: {
-    minHeight: 78,
-    width: "100%",
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: "#FFFFFF",
-    borderRadius: 18,
-    paddingHorizontal: 13,
-    paddingVertical: 11,
-    marginBottom: 10,
-    borderWidth: 1,
-    borderColor: "#E2E8F0",
-    elevation: 2,
-  },
-
-  contactCard: {
-    minHeight: 72,
-    width: "100%",
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: "#FFFFFF",
-    borderRadius: 18,
-    paddingHorizontal: 13,
-    paddingVertical: 11,
-    marginBottom: 10,
-    borderWidth: 1,
-    borderColor: "#E2E8F0",
-  },
-
-  deviceCardPressed: {
-    backgroundColor: "#EFF6FF",
-    borderColor: "#BFDBFE",
-    transform: [
-      {
-        scale: 0.985,
-      },
-    ],
-  },
-
-  deviceCardConnecting: {
-    borderColor: "#93C5FD",
-    backgroundColor: "#EFF6FF",
-  },
-
-  deviceIcon: {
-    width: 48,
-    height: 48,
-    borderRadius: 16,
+    borderRadius: 22,
     backgroundColor: "#EFF6FF",
     alignItems: "center",
     justifyContent: "center",
     marginRight: 12,
   },
-
-  deviceInfo: {
-    flex: 1,
-    minWidth: 0,
-  },
-
-  deviceName: {
+  nameRow: { flexDirection: "row", alignItems: "center", maxWidth: "100%" },
+  cardTitle: {
     fontSize: 15,
-    fontWeight: "800",
+    fontWeight: "bold",
     color: "#1E293B",
+    flexShrink: 1,
   },
-
-  deviceAddress: {
-    fontSize: 10,
-    color: "#94A3B8",
-    marginTop: 3,
-  },
-
-  onlineRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    marginTop: 5,
-  },
-
-  onlineDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
+  unreadBadge: {
+    minWidth: 21,
+    height: 21,
+    borderRadius: 11,
     backgroundColor: "#22C55E",
-    marginRight: 5,
-  },
-
-  onlineText: {
-    fontSize: 10,
-    fontWeight: "600",
-    color: "#16A34A",
-  },
-
-  connectArea: {
-    minWidth: 65,
-    alignItems: "flex-end",
-    justifyContent: "center",
-    marginLeft: 6,
-  },
-
-  connectText: {
-    fontSize: 11,
-    fontWeight: "800",
-    color: "#2563EB",
-    marginBottom: 2,
-  },
-
-  connectingText: {
-    fontSize: 10,
-    fontWeight: "700",
-    color: "#2563EB",
-    textAlign: "right",
-  },
-
-  knownText: {
-    fontSize: 10,
-    fontWeight: "700",
-    color: "#94A3B8",
-    textAlign: "right",
-  },
-
-  emptyBox: {
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 35,
-    paddingVertical: 30,
+    marginLeft: 7,
+    paddingHorizontal: 5,
   },
-
-  emptyIcon: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
+  unreadBadgeText: { color: "#FFFFFF", fontSize: 10, fontWeight: "900" },
+  addBtn: {
+    backgroundColor: "#3B82F6",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 12,
+  },
+  greenDot: {
+    position: "absolute",
+    top: 1,
+    right: 1,
+    width: 11,
+    height: 11,
+    borderRadius: 6,
+    backgroundColor: "#22C55E",
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
+  },
+  subTabs: {
+    flexDirection: "row",
+    margin: 16,
     backgroundColor: "#E2E8F0",
+    borderRadius: 8,
+    padding: 4,
+  },
+  subTab: {
+    flex: 1,
+    alignItems: "center",
+    paddingVertical: 8,
+    borderRadius: 6,
+    position: "relative",
+  },
+  subTabActive: { backgroundColor: "#fff", elevation: 2 },
+  subTabText: { fontSize: 11, fontWeight: "bold", color: "#64748B" },
+  subTabTextActive: { color: "#0F172A" },
+  smallCount: {
+    position: "absolute",
+    right: 7,
+    top: 3,
+    minWidth: 15,
+    height: 15,
+    borderRadius: 8,
+    backgroundColor: "#22C55E",
     alignItems: "center",
     justifyContent: "center",
-    marginBottom: 12,
+    paddingHorizontal: 3,
   },
-
-  emptyTitle: {
-    fontSize: 16,
-    fontWeight: "800",
-    color: "#334155",
-    textAlign: "center",
+  smallCountText: { color: "#fff", fontSize: 8, fontWeight: "900" },
+  reqBtnY: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: "#22C55E",
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 8,
   },
-
+  reqBtnN: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: "#EF4444",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  emptyBox: { alignItems: "center", justifyContent: "center", paddingTop: 50 },
   emptyText: {
-    fontSize: 12,
-    color: "#94A3B8",
-    textAlign: "center",
-    marginTop: 5,
-    lineHeight: 18,
+    marginTop: 10,
+    fontSize: 14,
+    fontWeight: "600",
+    color: "#64748B",
   },
+  emptySubText: { fontSize: 12, color: "#94A3B8", marginTop: 4 },
 });
 
 export default HomeScreen;
