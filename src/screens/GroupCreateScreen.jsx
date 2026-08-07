@@ -68,7 +68,7 @@ const GroupCreateScreen = ({ navigation }) => {
         </View>
         <View style={{ flex: 1 }}>
           <Text style={styles.contactName} numberOfLines={1}>
-            {item.deviceName || "SafeZone User"}
+            {item.deviceName || "Ora User"}
           </Text>
           <Text style={styles.contactStatus}>
             {item.status === "online"

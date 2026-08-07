@@ -1,10 +1,10 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
 
-const CONTACTS_KEY = "@safezone_contacts_v2";
-const REQUESTS_KEY = "@safezone_requests_v2";
-const SENT_KEY = "@safezone_sent_requests_v2";
-const REJECTED_KEY = "@safezone_rejected_v2";
+const CONTACTS_KEY = "@Ora_contacts_v2";
+const REQUESTS_KEY = "@Ora_requests_v2";
+const SENT_KEY = "@Ora_sent_requests_v2";
+const REJECTED_KEY = "@Ora_rejected_v2";
 
 export const useContactStore = create((set, get) => ({
     contacts: [],
@@ -49,7 +49,7 @@ export const useContactStore = create((set, get) => ({
 
             const normalized = {
                 peerId: contact.peerId,
-                deviceName: contact.deviceName || "SafeZone User",
+                deviceName: contact.deviceName || "Ora User",
                 deviceAddress: contact.deviceAddress || "",
                 accepted: contact.accepted !== false,
                 status: contact.status || "offline",
@@ -101,6 +101,35 @@ export const useContactStore = create((set, get) => ({
                 ? { ...contact, status, lastSeen: status !== "out_of_range" ? Date.now() : contact.lastSeen }
                 : contact,
         );
+        set({ contacts: updated });
+        await AsyncStorage.setItem(CONTACTS_KEY, JSON.stringify(updated));
+    },
+
+    // NAYA: kisi contact ki latest received location save karta hai.
+    // socketService.js ke handleLocationUpdate() se call hota hai jab
+    // "location_update" packet kisi contact se milta hai. Contact list
+    // me hi ek "lastLocation" field ke roop me store hota hai — koi
+    // alag storage key nahi banayi, contacts ke saath hi persist hota hai.
+    updateContactLocation: async (peerId, { latitude, longitude, updatedAt }) => {
+        if (!peerId) return;
+        const current = get().contacts;
+
+        const exists = current.some((c) => c.peerId === peerId);
+        if (!exists) return; // Sirf existing contacts ke liye — strangers ka location yahan store nahi karte.
+
+        const updated = current.map((contact) =>
+            contact.peerId === peerId
+                ? {
+                    ...contact,
+                    lastLocation: {
+                        latitude: typeof latitude === "number" ? latitude : null,
+                        longitude: typeof longitude === "number" ? longitude : null,
+                        updatedAt: updatedAt || Date.now(),
+                    },
+                }
+                : contact,
+        );
+
         set({ contacts: updated });
         await AsyncStorage.setItem(CONTACTS_KEY, JSON.stringify(updated));
     },
@@ -202,7 +231,7 @@ export const useContactStore = create((set, get) => ({
                 {
                     requestId: `unfriend_${Date.now()}`,
                     deviceAddress: deviceAddress || "",
-                    toName: name || "SafeZone User",
+                    toName: name || "Ora User",
                     toPeerId: peerId,
                     status: "rejected",
                     rejectedAt: Date.now()

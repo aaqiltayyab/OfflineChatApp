@@ -1,8 +1,8 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
-const IDENTITY_KEY = "@safezone_identity_v1";
-const CURRENT_USER_KEY = "@safezone_current_user";
-const ACCOUNTS_KEY = "@safezone_accounts";
+const IDENTITY_KEY = "@Ora_identity_v1";
+const CURRENT_USER_KEY = "@Ora_current_user";
+const ACCOUNTS_KEY = "@Ora_accounts";
 
 let cachedIdentity = null;
 
@@ -40,7 +40,7 @@ export const getLocalIdentity = async () => {
                 if (user?.userId) {
                     const identity = {
                         id: user.userId,
-                        name: user.name || "SafeZone User",
+                        name: user.name || "Ora User",
                     };
 
                     cachedIdentity = identity;
@@ -73,7 +73,7 @@ export const getLocalIdentity = async () => {
                 if (parsed?.id) {
                     cachedIdentity = {
                         id: parsed.id,
-                        name: parsed.name || "SafeZone User",
+                        name: parsed.name || "Ora User",
                     };
 
                     return cachedIdentity;
@@ -86,7 +86,7 @@ export const getLocalIdentity = async () => {
          */
         const identity = {
             id: createRandomId(),
-            name: "SafeZone User",
+            name: "Ora User",
         };
 
         await AsyncStorage.setItem(IDENTITY_KEY, JSON.stringify(identity));
@@ -99,7 +99,7 @@ export const getLocalIdentity = async () => {
 
         const fallback = {
             id: createRandomId(),
-            name: "SafeZone User",
+            name: "Ora User",
         };
 
         cachedIdentity = fallback;
@@ -193,7 +193,7 @@ export const deleteLocalAccount = async () => {
         await AsyncStorage.multiRemove([
             IDENTITY_KEY,
             CURRENT_USER_KEY,
-            "@safezone_logged_in",
+            "@Ora_logged_in",
         ]);
 
         cachedIdentity = null;

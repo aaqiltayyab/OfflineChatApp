@@ -13,7 +13,7 @@ import {
 } from "react-native-wifi-p2p";
 
 /* ============================================================
-   SAFEZONE WIFI DIRECT SERVICE
+   Ora WIFI DIRECT SERVICE
 ============================================================ */
 
 let initialized = false;

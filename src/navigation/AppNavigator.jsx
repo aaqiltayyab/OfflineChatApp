@@ -4,6 +4,7 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { useEffect, useState } from "react";
 import { ActivityIndicator, View } from "react-native";
 
+import AdminDashboard from "../screens/Admindashboardscreen";
 import ChatScreen from "../screens/ChatScreen";
 import GroupChatScreen from "../screens/GroupChatScreen";
 import GroupCreateScreen from "../screens/GroupCreateScreen";
@@ -13,6 +14,7 @@ import LandingScreen from "../screens/LandingScreen";
 import LoginScreen from "../screens/LoginScreen";
 import ProfileScreen from "../screens/ProfileScreen";
 import SignupScreen from "../screens/SignupScreen";
+import SOSDetailScreen from "../screens/SOSDetailScreen";
 
 const Stack = createNativeStackNavigator();
 
@@ -23,7 +25,7 @@ const AppNavigator = () => {
     const checkAuth = async () => {
       try {
         // FOOLPROOF LOGIN CHECK: Sirf ye simple flag check hoga ab
-        const isLoggedIn = await AsyncStorage.getItem("@safezone_logged_in");
+        const isLoggedIn = await AsyncStorage.getItem("@Ora_logged_in");
         if (isLoggedIn === "true") {
           setInitialRoute("Home");
           return;
@@ -57,6 +59,7 @@ const AppNavigator = () => {
         screenOptions={{ headerShown: false, animation: "slide_from_right" }}
       >
         <Stack.Screen name="Landing" component={LandingScreen} />
+        <Stack.Screen name="AdminDashboard" component={AdminDashboard} />
         <Stack.Screen name="Signup" component={SignupScreen} />
         <Stack.Screen name="Login" component={LoginScreen} />
         <Stack.Screen name="Home" component={HomeScreen} />
@@ -65,6 +68,7 @@ const AppNavigator = () => {
         <Stack.Screen name="GroupCreate" component={GroupCreateScreen} />
         <Stack.Screen name="GroupChat" component={GroupChatScreen} />
         <Stack.Screen name="GroupSettings" component={GroupSettingsScreen} />
+        <Stack.Screen name="SOSDetail" component={SOSDetailScreen} />
       </Stack.Navigator>
     </NavigationContainer>
   );

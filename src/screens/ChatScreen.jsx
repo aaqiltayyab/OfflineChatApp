@@ -4,6 +4,7 @@ import {
   Alert,
   FlatList,
   KeyboardAvoidingView,
+  Linking, // NAYA: Link detect karne ke liye
   Platform,
   StyleSheet,
   Text,
@@ -32,6 +33,32 @@ const STATUS_META = {
   out_of_range: { color: "#94A3B8", label: "Out of range" },
 };
 
+// NAYA: URL ko detect karke clickable banane wala function
+const renderTextWithLinks = (text, isMe) => {
+  if (!text) return null;
+  const urlRegex = /(https?:\/\/[^\s]+)/g;
+  const parts = text.split(urlRegex);
+
+  return parts.map((part, index) => {
+    if (part.match(urlRegex)) {
+      return (
+        <Text
+          key={index}
+          style={{
+            // isMe bubble dark blue hota hai isliye wahan link light blue rakha hai
+            color: isMe ? "#BFDBFE" : "#2563EB",
+            textDecorationLine: "underline",
+          }}
+          onPress={() => Linking.openURL(part)}
+        >
+          {part}
+        </Text>
+      );
+    }
+    return <Text key={index}>{part}</Text>;
+  });
+};
+
 const ChatScreen = ({ route, navigation }) => {
   const { peerId, contactName } = route.params || {};
   const [inputText, setInputText] = useState("");
@@ -50,7 +77,6 @@ const ChatScreen = ({ route, navigation }) => {
   );
   const syncPresenceFromScan = useContactStore((s) => s.syncPresenceFromScan);
 
-  // NAYA: Check agar banda unfriended hai
   const isUnfriended = !contact;
   const statusMeta = isUnfriended
     ? STATUS_META.out_of_range
@@ -69,7 +95,7 @@ const ChatScreen = ({ route, navigation }) => {
     init();
 
     const timer = setInterval(async () => {
-      if (!mounted || isUnfriended) return; // Unfriended hai to sync mat karo
+      if (!mounted || isUnfriended) return;
       await flushOutbox();
       try {
         const nearby = await getNearbyDevices();
@@ -100,7 +126,7 @@ const ChatScreen = ({ route, navigation }) => {
   };
 
   const handleOptions = () => {
-    if (isUnfriended) return; // Pehle se unfriended hai to kuch mat karo
+    if (isUnfriended) return;
     Alert.alert(
       "Unfriend User",
       `Are you sure you want to unfriend ${contact?.deviceName || contactName}? You will not be able to send them messages.`,
@@ -112,7 +138,6 @@ const ChatScreen = ({ route, navigation }) => {
           onPress: async () => {
             try {
               if (unfriendUser) {
-                // NOTE: Ab yahan se sirf contact list se hategi, chat HISTORY delete nahi hogi
                 await unfriendUser(
                   peerId,
                   contact?.deviceAddress,
@@ -128,9 +153,7 @@ const ChatScreen = ({ route, navigation }) => {
     );
   };
 
-  // NAYA: Dobara request bhejne ke liye function
   const handleReAddFriend = async () => {
-    // Is device ka address rejected list se nikalo (agar available ho)
     const rejectedContact = useContactStore
       .getState()
       .rejectedRequests.find(
@@ -180,7 +203,8 @@ const ChatScreen = ({ route, navigation }) => {
               isMe ? styles.myText : styles.otherText,
             ]}
           >
-            {item.text}
+            {/* NAYA: Yahan helper function add kiya hai */}
+            {renderTextWithLinks(item.text, isMe)}
           </Text>
           <View style={styles.messageMeta}>
             <Text
@@ -272,7 +296,6 @@ const ChatScreen = ({ route, navigation }) => {
           )}
         </View>
 
-        {/* NAYA: Unfriended Banner */}
         {isUnfriended && (
           <View style={styles.unfriendedBanner}>
             <Feather
@@ -414,7 +437,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-
   unfriendedBanner: {
     backgroundColor: "#FEF3C7",
     padding: 10,
@@ -438,7 +460,6 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
   },
-
   chatArea: { paddingHorizontal: 14, paddingTop: 16, paddingBottom: 18 },
   emptyList: { flexGrow: 1 },
   messageRow: {

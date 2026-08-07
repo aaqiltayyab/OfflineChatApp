@@ -1,26 +1,25 @@
 {
   "expo": {
-    "name": "SafeZone",
-    "slug": "offlinemeshapp",
+    "name": "Ora",
+    "slug": "ora",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
-    "splash": {
-      "image": "./assets/splash.png",
-      "resizeMode": "contain",
-      "backgroundColor": "#ffffff"
-    },
+    "userInterfaceStyle": "dark",
+    "jsEngine": "hermes",
     "assetBundlePatterns": ["**/*"],
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Ora needs your location to include it in SOS alerts."
+      }
     },
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundColor": "#ffffff"
+        "backgroundColor": "#080F1D"
       },
-      "package": "com.safezone.safezone",
+      "package": "com.Ora.Ora",
       "permissions": [
         "INTERNET",
         "ACCESS_NETWORK_STATE",
@@ -44,6 +43,20 @@
           "android": {
             "minSdkVersion": 24
           }
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Allow Ora to use your location to include it in SOS alerts."
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash.png",
+          "resizeMode": "contain",
+          "backgroundColor": "#080F1D"
         }
       ]
     ],

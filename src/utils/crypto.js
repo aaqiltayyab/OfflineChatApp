@@ -2,8 +2,8 @@
 import CryptoJS from "crypto-js";
 
 // AES ke liye Fixed 16-character Key aur IV (Isse random number generator wala error nahi aayega)
-const key = CryptoJS.enc.Utf8.parse('safezone_key_123'); // 16 bytes
-const iv = CryptoJS.enc.Utf8.parse('safezone_iv_1234');  // 16 bytes
+const key = CryptoJS.enc.Utf8.parse('Ora_key_123'); // 16 bytes
+const iv = CryptoJS.enc.Utf8.parse('Ora_iv_1234');  // 16 bytes
 
 // 1. SHA-256 Hash (Supabase Online Database ke liye)
 export const hashPassword = (password) => {

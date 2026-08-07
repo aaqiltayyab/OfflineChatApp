@@ -1,4 +1,6 @@
 import { Feather } from "@expo/vector-icons";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useFocusEffect } from "@react-navigation/native";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
@@ -6,28 +8,36 @@ import {
   Dimensions,
   Easing,
   FlatList,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   ToastAndroid,
   TouchableOpacity,
+  Vibration,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { subscribeOnPeersUpdates } from "react-native-wifi-p2p";
 
 import {
+  broadcastSOSNearby,
   cancelFriendRequest,
   connectAndRequestFriend,
   flushOutbox,
   getCachedPeerName,
   primePeerNameCache,
   respondToFriendRequest,
+  sendSOSToAllContactsAndGroups,
+  shareCurrentLocationWithContacts,
   startChatConnection,
   subscribeToPeerIdentity,
+  subscribeToSOSAlerts,
   unfriendUser,
 } from "../services/socketService";
+
+import { syncLastSeenIfOnline } from "../services/supabase";
 
 import {
   discoverDevices,
@@ -39,13 +49,22 @@ import {
 
 import { useChatStore } from "../store/useChatStore";
 import { useContactStore } from "../store/useContactStore";
+import { useSOSStore } from "../store/useSOSStore";
 
 const { width } = Dimensions.get("window");
+const SOS_COOLDOWN_MS = 30000;
+const TAB_COUNT = 3; // Chats, Discover, SOS  (Requests ab Chats ke andar hai)
+const TAB_WIDTH = width / TAB_COUNT;
 
 const HomeScreen = ({ navigation }) => {
   const [activeTabIndex, setActiveTabIndex] = useState(0);
   const [reqTab, setReqTab] = useState("received");
-  const [chatTab, setChatTab] = useState("friends");
+  const [chatTab, setChatTab] = useState("friends"); // "friends" | "groups" | "requests"
+  const [isAdmin, setIsAdmin] = useState(false);
+
+  const [sosChooseVisible, setSosChooseVisible] = useState(false);
+  const [sosSending, setSosSending] = useState(false);
+  const lastSosSentAtRef = useRef(0);
 
   const scrollViewRef = useRef(null);
   const slideAnim = useRef(new Animated.Value(0)).current;
@@ -63,6 +82,10 @@ const HomeScreen = ({ navigation }) => {
   const conversations = useChatStore((s) => s.conversations);
   const loadMessages = useChatStore((s) => s.loadMessages);
 
+  const sosAlerts = useSOSStore((s) => s.alerts);
+  const loadSOSAlerts = useSOSStore((s) => s.loadSOSAlerts);
+  const markSOSRead = useSOSStore((s) => s.markSOSRead);
+
   const totalUnread = Object.values(conversations).reduce(
     (total, convo) => total + Number(convo?.unreadCount || 0),
     0,
@@ -71,14 +94,22 @@ const HomeScreen = ({ navigation }) => {
     (c) => c?.type === "group",
   );
 
+  const sosList = Object.values(sosAlerts).sort(
+    (a, b) =>
+      (b.receivedAt || b.createdAt || 0) - (a.receivedAt || a.createdAt || 0),
+  );
+  const sosUnreadCount = sosList.filter((a) => !a.read).length;
+
+  // Chats tab ka top badge ab dono cheeze count karta hai — unread messages
+  // + pending friend requests — kyunki Requests ab isi tab ke andar hai.
+  const chatsTabBadgeCount = totalUnread + pendingRequests.length;
+
   const [devices, setDevices] = useState([]);
   const [isScanning, setIsScanning] = useState(false);
   const [requestingAddress, setRequestingAddress] = useState(null);
   const [peerNames, setPeerNames] = useState({});
   const [localSent, setLocalSent] = useState(new Set());
   const [optimisticSent, setOptimisticSent] = useState([]);
-  // NAYA: Bluetooth jaisa auto-scan toggle — Discover tab khulte hi ye true
-  // hota hai, isse background me khud discovery chalti rehti hai.
   const [autoScanEnabled, setAutoScanEnabled] = useState(true);
   const autoScanTimerRef = useRef(null);
 
@@ -86,10 +117,12 @@ const HomeScreen = ({ navigation }) => {
     let mounted = true;
     let peerSub = null;
     let unsubscribeIdentity = null;
+    let unsubscribeSOS = null;
 
     const setup = async () => {
       if (typeof loadMessages === "function") await loadMessages();
       if (typeof loadContacts === "function") await loadContacts();
+      if (typeof loadSOSAlerts === "function") await loadSOSAlerts();
 
       const cached = await primePeerNameCache();
       if (mounted) setPeerNames((prev) => ({ ...cached, ...prev }));
@@ -102,6 +135,14 @@ const HomeScreen = ({ navigation }) => {
 
       if (typeof startChatConnection === "function")
         await startChatConnection();
+
+      // NAYA: App open hote hi (har baar) current location le kar
+      // sabhi online contacts ko bhej do. Android + iOS dono pe same
+      // code chalta hai (expo-location cross-platform hai) — koi
+      // alag build ya platform-check nahi chahiye.
+      if (mounted && typeof shareCurrentLocationWithContacts === "function") {
+        shareCurrentLocationWithContacts().catch(() => {});
+      }
 
       peerSub = subscribeOnPeersUpdates(({ devices: found }) => {
         if (!mounted) return;
@@ -119,9 +160,22 @@ const HomeScreen = ({ navigation }) => {
 
     setup();
 
+    unsubscribeSOS = subscribeToSOSAlerts(
+      ({ fromName, message, isGroup, groupName }) => {
+        if (!mounted) return;
+        Vibration.vibrate([0, 400, 200, 400]);
+        Alert.alert(
+          `🆘 SOS from ${fromName || "Ora User"}${isGroup ? ` (${groupName})` : ""}`,
+          message || "Emergency! I need help.",
+          [{ text: "OK" }],
+        );
+      },
+    );
+
     const timer = setInterval(async () => {
       if (!mounted) return;
       if (typeof flushOutbox === "function") await flushOutbox();
+      syncLastSeenIfOnline();
       try {
         const nearby = await getNearbyDevices();
         if (mounted && Array.isArray(nearby)) {
@@ -137,12 +191,21 @@ const HomeScreen = ({ navigation }) => {
       clearInterval(timer);
       if (peerSub) peerSub.remove();
       if (unsubscribeIdentity) unsubscribeIdentity();
+      if (unsubscribeSOS) unsubscribeSOS();
       stopDiscovery();
     };
   }, []);
 
-  // Jab koi optimistic "sent" request contact ban jaaye (accept ho jaaye),
-  // to use local optimisticSent list se hata do taaki stale card na dikhe.
+  useFocusEffect(
+    useCallback(() => {
+      const checkAdmin = async () => {
+        const adminFlag = await AsyncStorage.getItem("@Ora_is_admin");
+        setIsAdmin(adminFlag === "true");
+      };
+      checkAdmin();
+    }, []),
+  );
+
   useEffect(() => {
     if (!optimisticSent.length) return;
     const stillPending = optimisticSent.filter(
@@ -153,10 +216,6 @@ const HomeScreen = ({ navigation }) => {
     }
   }, [contacts, optimisticSent]);
 
-  // NAYA: Bluetooth ki tarah auto-scan — Discover tab active hote hi (aur
-  // autoScanEnabled true hone tak) khud-ba-khud har ~4s me discovery
-  // dobara chalti hai, koi button dabane ki zarurat nahi. Tab se hatte
-  // hi ya pause karne par ye ruk jaata hai (battery bachane ke liye).
   useEffect(() => {
     if (activeTabIndex !== 1 || !autoScanEnabled) {
       setIsScanning(false);
@@ -215,8 +274,6 @@ const HomeScreen = ({ navigation }) => {
     ).start();
   };
 
-  // Manual pause/resume — auto-scan already chalti rehti hai Discover tab
-  // khulte hi, ye button sirf battery bachane ke liye rok/chalu karne ka option deta hai.
   const handleStopScan = async () => {
     await stopDiscovery();
     setAutoScanEnabled(false);
@@ -260,7 +317,7 @@ const HomeScreen = ({ navigation }) => {
           getCachedPeerName(address) ||
           device.deviceName ||
           device.name ||
-          "SafeZone User";
+          "Ora User";
         setOptimisticSent((prev) => [
           ...prev,
           {
@@ -366,7 +423,7 @@ const HomeScreen = ({ navigation }) => {
 
   useEffect(() => {
     Animated.spring(slideAnim, {
-      toValue: activeTabIndex * (width / 3),
+      toValue: activeTabIndex * TAB_WIDTH,
       useNativeDriver: true,
       bounciness: 4,
     }).start();
@@ -385,6 +442,227 @@ const HomeScreen = ({ navigation }) => {
     ...sentRequests,
   ];
 
+  const isSosCoolingDown = () =>
+    Date.now() - lastSosSentAtRef.current < SOS_COOLDOWN_MS;
+
+  const handleSOSPress = () => {
+    if (isSosCoolingDown()) {
+      ToastAndroid.show(
+        "SOS already sent recently. Please wait a bit.",
+        ToastAndroid.SHORT,
+      );
+      return;
+    }
+
+    Alert.alert(
+      "Send SOS Alert?",
+      "Are you sure you want to send an SOS alert?",
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Continue", onPress: () => setSosChooseVisible(true) },
+      ],
+    );
+  };
+
+  const handleSOSToContacts = async () => {
+    setSosChooseVisible(false);
+    setSosSending(true);
+    try {
+      const result = await sendSOSToAllContactsAndGroups(DEFAULT_SOS_TEXT);
+      lastSosSentAtRef.current = Date.now();
+      ToastAndroid.show(
+        `SOS sent to ${result.deliveredToContacts}/${result.totalContacts} friends and ${result.totalGroups} group(s)`,
+        ToastAndroid.LONG,
+      );
+    } catch (error) {
+      ToastAndroid.show("Failed to send SOS", ToastAndroid.SHORT);
+    } finally {
+      setSosSending(false);
+    }
+  };
+
+  // "Nearby" ab sirf strangers tak seemit nahi — isme Friends + Groups
+  // dono bhi included hain (dono functions ek sath call ho rahe hain).
+  // "My Contacts & Groups" button (handleSOSToContacts) jaan-boojh kar
+  // isse alag rakha hai — wo sirf friends/groups tak hi jaata hai,
+  // Nearby broadcast nahi karta.
+  const handleSOSNearby = async () => {
+    setSosChooseVisible(false);
+    setSosSending(true);
+    try {
+      const strangerAddresses = visibleDevices
+        .map((d) => d.deviceAddress)
+        .filter(Boolean);
+
+      const [nearbyResult, contactsResult] = await Promise.all([
+        broadcastSOSNearby(DEFAULT_SOS_TEXT, strangerAddresses),
+        sendSOSToAllContactsAndGroups(DEFAULT_SOS_TEXT),
+      ]);
+
+      lastSosSentAtRef.current = Date.now();
+
+      const nearbyCount = strangerAddresses.length;
+      const friendsCount = contactsResult?.deliveredToContacts || 0;
+      const totalFriends = contactsResult?.totalContacts || 0;
+      const groupsCount = contactsResult?.totalGroups || 0;
+
+      ToastAndroid.show(
+        `SOS sent → Nearby: ${nearbyCount}, Friends: ${friendsCount}/${totalFriends}, Groups: ${groupsCount}`,
+        ToastAndroid.LONG,
+      );
+    } catch (error) {
+      ToastAndroid.show("Failed to send SOS", ToastAndroid.SHORT);
+    } finally {
+      setSosSending(false);
+    }
+  };
+
+  const openSOSDetail = (alertId) => {
+    markSOSRead(alertId);
+    navigation.navigate("SOSDetail", { alertId });
+  };
+
+  // Requests content ab yahan ek reusable function ban gaya hai, kyunki
+  // ye ab Chats tab ke andar teesre sub-tab ke roop me render hota hai.
+  const renderRequestsContent = () => (
+    <View style={{ flex: 1 }}>
+      <View style={styles.subTabs}>
+        {["received", "sent", "rejected"].map((tab) => (
+          <Pressable
+            key={tab}
+            style={[styles.subTab, reqTab === tab && styles.subTabActive]}
+            onPress={() => setReqTab(tab)}
+          >
+            <Text
+              style={[
+                styles.subTabText,
+                reqTab === tab && styles.subTabTextActive,
+              ]}
+            >
+              {tab.toUpperCase()}
+            </Text>
+            {tab === "received" && pendingRequests.length > 0 && (
+              <View style={styles.smallCount}>
+                <Text style={styles.smallCountText}>
+                  {pendingRequests.length}
+                </Text>
+              </View>
+            )}
+          </Pressable>
+        ))}
+      </View>
+      <FlatList
+        data={
+          reqTab === "received"
+            ? pendingRequests
+            : reqTab === "sent"
+              ? displaySentRequests
+              : rejectedRequests
+        }
+        keyExtractor={(i, idx) =>
+          i.requestId || i.optimisticId || i.toPeerId || idx.toString()
+        }
+        ListEmptyComponent={
+          <View style={styles.emptyBox}>
+            <Feather name="inbox" size={30} color="#94A3B8" />
+            <Text style={styles.emptyText}>No {reqTab} requests found</Text>
+          </View>
+        }
+        renderItem={({ item }) => {
+          const alreadyResent =
+            sentRequests.some((r) => r.deviceAddress === item.deviceAddress) ||
+            localSent.has(item.deviceAddress);
+          return (
+            <View style={styles.card}>
+              <View style={styles.iconBg}>
+                <Feather name="user-plus" size={20} color="#3B82F6" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.cardTitle}>
+                  {item.fromName || item.toName || "Ora User"}
+                </Text>
+                <Text style={{ fontSize: 11, color: "#64748B", marginTop: 2 }}>
+                  {reqTab === "received"
+                    ? "Wants to connect with you"
+                    : reqTab === "sent"
+                      ? "Request sent — waiting for response"
+                      : "You rejected this request"}
+                </Text>
+              </View>
+
+              {reqTab === "received" && (
+                <View style={{ flexDirection: "row" }}>
+                  <TouchableOpacity
+                    style={styles.reqBtnY}
+                    onPress={() => {
+                      if (typeof respondToFriendRequest === "function")
+                        respondToFriendRequest(item.requestId, true);
+                    }}
+                  >
+                    <Feather name="check" color="#fff" size={16} />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.reqBtnN}
+                    onPress={() => {
+                      if (typeof respondToFriendRequest === "function")
+                        respondToFriendRequest(item.requestId, false);
+                    }}
+                  >
+                    <Feather name="x" color="#fff" size={16} />
+                  </TouchableOpacity>
+                </View>
+              )}
+
+              {reqTab === "sent" && (
+                <TouchableOpacity
+                  style={[styles.reqBtnN, { backgroundColor: "#94A3B8" }]}
+                  onPress={() => handleCancelRequest(item)}
+                >
+                  <Feather name="x" color="#fff" size={16} />
+                </TouchableOpacity>
+              )}
+
+              {reqTab === "rejected" && (
+                <View style={{ flexDirection: "row", alignItems: "center" }}>
+                  {!alreadyResent && (
+                    <TouchableOpacity
+                      style={styles.reqBtnY}
+                      disabled={requestingAddress === item.deviceAddress}
+                      onPress={() =>
+                        handleAddFriend({
+                          deviceAddress: item.deviceAddress,
+                        })
+                      }
+                    >
+                      <Feather
+                        name={
+                          requestingAddress === item.deviceAddress
+                            ? "clock"
+                            : "user-plus"
+                        }
+                        color="#fff"
+                        size={16}
+                      />
+                    </TouchableOpacity>
+                  )}
+                  <TouchableOpacity
+                    style={[styles.reqBtnN, { backgroundColor: "#94A3B8" }]}
+                    onPress={() => handleDeleteRejected(item)}
+                  >
+                    <Feather name="trash-2" color="#fff" size={16} />
+                  </TouchableOpacity>
+                </View>
+              )}
+            </View>
+          );
+        }}
+        contentContainerStyle={{ padding: 16 }}
+      />
+    </View>
+  );
+
+  const TABS = ["Chats", "Discover", "SOS"];
+
   return (
     <SafeAreaView style={styles.container} edges={["top"]}>
       <View style={styles.header}>
@@ -394,11 +672,23 @@ const HomeScreen = ({ navigation }) => {
         >
           <Feather name="user" size={20} color="#3B82F6" />
         </TouchableOpacity>
-        <Text style={styles.logoText}>SafeZone</Text>
+
+        <Text style={styles.logoText}>Ora</Text>
+
+        {isAdmin ? (
+          <TouchableOpacity
+            onPress={() => navigation.navigate("AdminDashboard")}
+            style={styles.adminBtn}
+          >
+            <Feather name="shield" size={20} color="#F59E0B" />
+          </TouchableOpacity>
+        ) : (
+          <View style={{ width: 40 }} />
+        )}
       </View>
 
       <View style={styles.tabBar}>
-        {["Chats", "Discover", "Requests"].map((tab, idx) => (
+        {TABS.map((tab, idx) => (
           <TouchableOpacity
             key={tab}
             style={styles.tabItem}
@@ -413,19 +703,17 @@ const HomeScreen = ({ navigation }) => {
               >
                 {tab}
               </Text>
-              {tab === "Requests" && pendingRequests.length > 0 && (
+              {tab === "Chats" && chatsTabBadgeCount > 0 && (
                 <View style={styles.tabBadge}>
                   <Text style={styles.tabBadgeText}>
-                    {pendingRequests.length > 99
-                      ? "99+"
-                      : pendingRequests.length}
+                    {chatsTabBadgeCount > 99 ? "99+" : chatsTabBadgeCount}
                   </Text>
                 </View>
               )}
-              {tab === "Chats" && totalUnread > 0 && (
-                <View style={styles.tabBadge}>
+              {tab === "SOS" && sosUnreadCount > 0 && (
+                <View style={[styles.tabBadge, { backgroundColor: "#EF4444" }]}>
                   <Text style={styles.tabBadgeText}>
-                    {totalUnread > 99 ? "99+" : totalUnread}
+                    {sosUnreadCount > 99 ? "99+" : sosUnreadCount}
                   </Text>
                 </View>
               )}
@@ -435,7 +723,7 @@ const HomeScreen = ({ navigation }) => {
         <Animated.View
           style={[
             styles.tabIndicator,
-            { transform: [{ translateX: slideAnim }] },
+            { width: TAB_WIDTH, transform: [{ translateX: slideAnim }] },
           ]}
         />
       </View>
@@ -447,7 +735,7 @@ const HomeScreen = ({ navigation }) => {
         showsHorizontalScrollIndicator={false}
         onMomentumScrollEnd={onMomentumScrollEnd}
       >
-        {/* TAB 1: CHATS */}
+        {/* TAB 1: CHATS (ab Friends, Groups, Requests teeno yahan hain) */}
         <View style={{ width }}>
           <View style={styles.subTabs}>
             <Pressable
@@ -482,9 +770,32 @@ const HomeScreen = ({ navigation }) => {
                 GROUPS
               </Text>
             </Pressable>
+            <Pressable
+              style={[
+                styles.subTab,
+                chatTab === "requests" && styles.subTabActive,
+              ]}
+              onPress={() => setChatTab("requests")}
+            >
+              <Text
+                style={[
+                  styles.subTabText,
+                  chatTab === "requests" && styles.subTabTextActive,
+                ]}
+              >
+                REQUESTS
+              </Text>
+              {pendingRequests.length > 0 && (
+                <View style={styles.smallCount}>
+                  <Text style={styles.smallCountText}>
+                    {pendingRequests.length}
+                  </Text>
+                </View>
+              )}
+            </Pressable>
           </View>
 
-          {chatTab === "friends" ? (
+          {chatTab === "friends" && (
             <FlatList
               data={contacts}
               keyExtractor={(item) => item.peerId}
@@ -499,8 +810,7 @@ const HomeScreen = ({ navigation }) => {
                 const unread = Number(
                   conversations[item.peerId]?.unreadCount || 0,
                 );
-                const contactName =
-                  item.deviceName || item.name || "SafeZone User";
+                const contactName = item.deviceName || item.name || "Ora User";
                 return (
                   <Pressable
                     style={styles.card}
@@ -558,7 +868,9 @@ const HomeScreen = ({ navigation }) => {
                 );
               }}
             />
-          ) : (
+          )}
+
+          {chatTab === "groups" && (
             <View style={{ padding: 16, flex: 1 }}>
               <TouchableOpacity
                 style={styles.createGroupBtn}
@@ -627,6 +939,8 @@ const HomeScreen = ({ navigation }) => {
               />
             </View>
           )}
+
+          {chatTab === "requests" && renderRequestsContent()}
         </View>
 
         {/* TAB 2: DISCOVER */}
@@ -746,150 +1060,147 @@ const HomeScreen = ({ navigation }) => {
           />
         </View>
 
-        {/* TAB 3: REQUESTS */}
+        {/* TAB 3: SOS */}
         <View style={{ width }}>
-          <View style={styles.subTabs}>
-            {["received", "sent", "rejected"].map((tab) => (
-              <Pressable
-                key={tab}
-                style={[styles.subTab, reqTab === tab && styles.subTabActive]}
-                onPress={() => setReqTab(tab)}
-              >
-                <Text
-                  style={[
-                    styles.subTabText,
-                    reqTab === tab && styles.subTabTextActive,
-                  ]}
-                >
-                  {tab.toUpperCase()}
-                </Text>
-                {tab === "received" && pendingRequests.length > 0 && (
-                  <View style={styles.smallCount}>
-                    <Text style={styles.smallCountText}>
-                      {pendingRequests.length}
-                    </Text>
-                  </View>
-                )}
-              </Pressable>
-            ))}
-          </View>
           <FlatList
-            data={
-              reqTab === "received"
-                ? pendingRequests
-                : reqTab === "sent"
-                  ? displaySentRequests
-                  : rejectedRequests
-            }
-            keyExtractor={(i, idx) =>
-              i.requestId || i.optimisticId || i.toPeerId || idx.toString()
-            }
+            data={sosList}
+            keyExtractor={(item) => item.alertId}
+            contentContainerStyle={{ padding: 16 }}
             ListEmptyComponent={
               <View style={styles.emptyBox}>
-                <Feather name="inbox" size={30} color="#94A3B8" />
-                <Text style={styles.emptyText}>No {reqTab} requests found</Text>
+                <Feather name="alert-triangle" size={30} color="#94A3B8" />
+                <Text style={styles.emptyText}>No SOS alerts received</Text>
               </View>
             }
             renderItem={({ item }) => {
-              const alreadyResent =
-                sentRequests.some(
-                  (r) => r.deviceAddress === item.deviceAddress,
-                ) || localSent.has(item.deviceAddress);
+              const timeLabel = new Date(
+                item.receivedAt || item.createdAt,
+              ).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
               return (
-                <View style={styles.card}>
-                  <View style={styles.iconBg}>
-                    <Feather name="user-plus" size={20} color="#3B82F6" />
+                <Pressable
+                  style={styles.card}
+                  onPress={() => openSOSDetail(item.alertId)}
+                >
+                  <View style={[styles.iconBg, { backgroundColor: "#FEE2E2" }]}>
+                    <Feather name="alert-triangle" size={20} color="#EF4444" />
+                    {!item.read && <View style={styles.redDot} />}
                   </View>
                   <View style={{ flex: 1 }}>
-                    <Text style={styles.cardTitle}>
-                      {item.fromName || item.toName || "SafeZone User"}
-                    </Text>
+                    <View style={styles.nameRow}>
+                      <Text style={styles.cardTitle} numberOfLines={1}>
+                        {item.fromName || "Ora User"}
+                      </Text>
+                      {item.isGroup && (
+                        <View
+                          style={[
+                            styles.smallTag,
+                            { backgroundColor: "#D1FAE5" },
+                          ]}
+                        >
+                          <Text
+                            style={[styles.smallTagText, { color: "#10B981" }]}
+                          >
+                            GROUP
+                          </Text>
+                        </View>
+                      )}
+                      {!item.isGroup && item.isStranger && (
+                        <View
+                          style={[
+                            styles.smallTag,
+                            { backgroundColor: "#FEF3C7" },
+                          ]}
+                        >
+                          <Text
+                            style={[styles.smallTagText, { color: "#B45309" }]}
+                          >
+                            STRANGER
+                          </Text>
+                        </View>
+                      )}
+                    </View>
                     <Text
-                      style={{ fontSize: 11, color: "#64748B", marginTop: 2 }}
+                      style={{ fontSize: 12, color: "#64748B", marginTop: 2 }}
+                      numberOfLines={1}
                     >
-                      {reqTab === "received"
-                        ? "Wants to connect with you"
-                        : reqTab === "sent"
-                          ? "Request sent — waiting for response"
-                          : "You rejected this request"}
+                      {item.message}
                     </Text>
                   </View>
-
-                  {reqTab === "received" && (
-                    <View style={{ flexDirection: "row" }}>
-                      <TouchableOpacity
-                        style={styles.reqBtnY}
-                        onPress={() => {
-                          if (typeof respondToFriendRequest === "function")
-                            respondToFriendRequest(item.requestId, true);
-                        }}
-                      >
-                        <Feather name="check" color="#fff" size={16} />
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={styles.reqBtnN}
-                        onPress={() => {
-                          if (typeof respondToFriendRequest === "function")
-                            respondToFriendRequest(item.requestId, false);
-                        }}
-                      >
-                        <Feather name="x" color="#fff" size={16} />
-                      </TouchableOpacity>
-                    </View>
-                  )}
-
-                  {reqTab === "sent" && (
-                    <TouchableOpacity
-                      style={[styles.reqBtnN, { backgroundColor: "#94A3B8" }]}
-                      onPress={() => handleCancelRequest(item)}
-                    >
-                      <Feather name="x" color="#fff" size={16} />
-                    </TouchableOpacity>
-                  )}
-
-                  {reqTab === "rejected" && (
-                    <View
-                      style={{ flexDirection: "row", alignItems: "center" }}
-                    >
-                      {!alreadyResent && (
-                        <TouchableOpacity
-                          style={styles.reqBtnY}
-                          disabled={requestingAddress === item.deviceAddress}
-                          onPress={() =>
-                            handleAddFriend({
-                              deviceAddress: item.deviceAddress,
-                            })
-                          }
-                        >
-                          <Feather
-                            name={
-                              requestingAddress === item.deviceAddress
-                                ? "clock"
-                                : "user-plus"
-                            }
-                            color="#fff"
-                            size={16}
-                          />
-                        </TouchableOpacity>
-                      )}
-                      <TouchableOpacity
-                        style={[styles.reqBtnN, { backgroundColor: "#94A3B8" }]}
-                        onPress={() => handleDeleteRejected(item)}
-                      >
-                        <Feather name="trash-2" color="#fff" size={16} />
-                      </TouchableOpacity>
-                    </View>
-                  )}
-                </View>
+                  <Text style={{ fontSize: 11, color: "#94A3B8" }}>
+                    {timeLabel}
+                  </Text>
+                </Pressable>
               );
             }}
-            contentContainerStyle={{ padding: 16 }}
           />
         </View>
       </ScrollView>
+
+      {/* SOS floating button */}
+      <TouchableOpacity
+        style={styles.sosButton}
+        onPress={handleSOSPress}
+        disabled={sosSending}
+        activeOpacity={0.8}
+      >
+        {sosSending ? (
+          <Feather name="loader" size={22} color="#fff" />
+        ) : (
+          <Feather name="alert-triangle" size={22} color="#fff" />
+        )}
+      </TouchableOpacity>
+
+      {/* Popup — choose target */}
+      <Modal
+        visible={sosChooseVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSosChooseVisible(false)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setSosChooseVisible(false)}
+        >
+          <Pressable style={styles.sosChooseBox} onPress={() => {}}>
+            <Text style={styles.sosChooseTitle}>Send SOS to?</Text>
+            <Text style={styles.sosChooseSub}>
+              Who would you like to send the SOS alert to?
+            </Text>
+
+            <TouchableOpacity
+              style={styles.sosChooseOption}
+              onPress={handleSOSToContacts}
+            >
+              <Feather name="users" size={18} color="#3B82F6" />
+              <Text style={styles.sosChooseOptionText}>
+                My Contacts & Groups
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.sosChooseOption}
+              onPress={handleSOSNearby}
+            >
+              <Feather name="radio" size={18} color="#3B82F6" />
+              <Text style={styles.sosChooseOptionText}>
+                Nearby (Strangers Too)
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.sosCancelBtn}
+              onPress={() => setSosChooseVisible(false)}
+            >
+              <Text style={styles.sosCancelText}>Cancel</Text>
+            </TouchableOpacity>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </SafeAreaView>
   );
 };
+
+const DEFAULT_SOS_TEXT = "Emergency! I need help. Please respond.";
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#F8FAFC" },
@@ -912,6 +1223,14 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  adminBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: "#FEF3C7",
+    alignItems: "center",
+    justifyContent: "center",
+  },
   tabBar: {
     flexDirection: "row",
     backgroundColor: "#FFFFFF",
@@ -919,15 +1238,14 @@ const styles = StyleSheet.create({
     borderBottomColor: "#E2E8F0",
     position: "relative",
   },
-  tabItem: { width: width / 3, paddingVertical: 14, alignItems: "center" },
+  tabItem: { width: TAB_WIDTH, paddingVertical: 14, alignItems: "center" },
   tabLabelRow: { flexDirection: "row", alignItems: "center" },
-  tabText: { fontSize: 14, fontWeight: "600", color: "#64748B" },
+  tabText: { fontSize: 13, fontWeight: "600", color: "#64748B" },
   tabTextActive: { color: "#3B82F6", fontWeight: "800" },
   tabIndicator: {
     position: "absolute",
     bottom: 0,
     left: 0,
-    width: width / 3,
     height: 3,
     backgroundColor: "#3B82F6",
     borderRadius: 3,
@@ -1076,6 +1394,24 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: "#FFFFFF",
   },
+  redDot: {
+    position: "absolute",
+    top: 1,
+    right: 1,
+    width: 11,
+    height: 11,
+    borderRadius: 6,
+    backgroundColor: "#EF4444",
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
+  },
+  smallTag: {
+    marginLeft: 7,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  smallTagText: { fontSize: 9, fontWeight: "900" },
   subTabs: {
     flexDirection: "row",
     margin: 16,
@@ -1085,7 +1421,9 @@ const styles = StyleSheet.create({
   },
   subTab: {
     flex: 1,
+    flexDirection: "row",
     alignItems: "center",
+    justifyContent: "center",
     paddingVertical: 8,
     borderRadius: 6,
     position: "relative",
@@ -1094,9 +1432,7 @@ const styles = StyleSheet.create({
   subTabText: { fontSize: 11, fontWeight: "bold", color: "#64748B" },
   subTabTextActive: { color: "#0F172A" },
   smallCount: {
-    position: "absolute",
-    right: 7,
-    top: 3,
+    marginLeft: 5,
     minWidth: 15,
     height: 15,
     borderRadius: 8,
@@ -1131,6 +1467,68 @@ const styles = StyleSheet.create({
     color: "#64748B",
   },
   emptySubText: { fontSize: 12, color: "#94A3B8", marginTop: 4 },
+
+  sosButton: {
+    position: "absolute",
+    right: 20,
+    bottom: 28,
+    width: 58,
+    height: 58,
+    borderRadius: 29,
+    backgroundColor: "#EF4444",
+    alignItems: "center",
+    justifyContent: "center",
+    elevation: 6,
+    shadowColor: "#EF4444",
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.4,
+    shadowRadius: 6,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(15, 23, 42, 0.5)",
+    justifyContent: "flex-end",
+  },
+  sosChooseBox: {
+    backgroundColor: "#FFFFFF",
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    padding: 24,
+    paddingBottom: 34,
+  },
+  sosChooseTitle: {
+    fontSize: 18,
+    fontWeight: "900",
+    color: "#0F172A",
+    textAlign: "center",
+  },
+  sosChooseSub: {
+    fontSize: 12,
+    color: "#64748B",
+    textAlign: "center",
+    marginTop: 4,
+    marginBottom: 18,
+  },
+  sosChooseOption: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#EFF6FF",
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 10,
+  },
+  sosChooseOptionText: {
+    marginLeft: 10,
+    fontSize: 15,
+    fontWeight: "700",
+    color: "#0F172A",
+  },
+  sosCancelBtn: {
+    marginTop: 6,
+    alignItems: "center",
+    paddingVertical: 10,
+  },
+  sosCancelText: { color: "#94A3B8", fontWeight: "700", fontSize: 13 },
 });
 
 export default HomeScreen;

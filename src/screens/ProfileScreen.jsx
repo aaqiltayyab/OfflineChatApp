@@ -26,10 +26,8 @@ const ProfileScreen = ({ navigation }) => {
   useEffect(() => {
     const loadProfileData = async () => {
       try {
-        const currentUserId = await AsyncStorage.getItem(
-          "@safezone_current_user",
-        );
-        const storedUsers = await AsyncStorage.getItem("@safezone_accounts");
+        const currentUserId = await AsyncStorage.getItem("@Ora_current_user");
+        const storedUsers = await AsyncStorage.getItem("@Ora_accounts");
 
         if (currentUserId && storedUsers) {
           const accounts = JSON.parse(storedUsers);
@@ -64,19 +62,14 @@ const ProfileScreen = ({ navigation }) => {
     }
 
     try {
-      const currentUserId = await AsyncStorage.getItem(
-        "@safezone_current_user",
-      );
-      const storedUsers = await AsyncStorage.getItem("@safezone_accounts");
+      const currentUserId = await AsyncStorage.getItem("@Ora_current_user");
+      const storedUsers = await AsyncStorage.getItem("@Ora_accounts");
 
       if (currentUserId && storedUsers) {
         const accounts = JSON.parse(storedUsers);
         if (accounts[currentUserId]) {
           accounts[currentUserId].name = editName.trim();
-          await AsyncStorage.setItem(
-            "@safezone_accounts",
-            JSON.stringify(accounts),
-          );
+          await AsyncStorage.setItem("@Ora_accounts", JSON.stringify(accounts));
           await setLocalName(editName.trim());
 
           setUserData({ ...userData, name: editName.trim() });
@@ -95,7 +88,7 @@ const ProfileScreen = ({ navigation }) => {
   const handleLogout = () => {
     Alert.alert(
       "Log Out",
-      "Are you sure you want to log out of your SafeZone account?",
+      "Are you sure you want to log out of your Ora account?",
       [
         { text: "Cancel", style: "cancel" },
         {
@@ -103,8 +96,8 @@ const ProfileScreen = ({ navigation }) => {
           style: "destructive",
           onPress: async () => {
             try {
-              await AsyncStorage.removeItem("@safezone_logged_in");
-              await AsyncStorage.removeItem("@safezone_current_user");
+              await AsyncStorage.removeItem("@Ora_logged_in");
+              await AsyncStorage.removeItem("@Ora_current_user");
               ToastAndroid.show(
                 "Logged out successfully! 🔒",
                 ToastAndroid.SHORT,
@@ -184,7 +177,7 @@ const ProfileScreen = ({ navigation }) => {
               </Text>
             </View>
             <Text style={styles.hint}>
-              This is your unique identity on the SafeZone network.
+              This is your unique identity on the Ora network.
             </Text>
           </View>
 

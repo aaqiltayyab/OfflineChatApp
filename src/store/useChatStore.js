@@ -1,7 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
 
-const CONVERSATIONS_KEY = "@safezone_conversations_v1";
+const CONVERSATIONS_KEY = "@Ora_conversations_v1";
 const MAX_MESSAGES = 2000;
 
 const normalizeMessage = (message) => ({

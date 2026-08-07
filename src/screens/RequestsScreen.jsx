@@ -55,7 +55,7 @@ const RequestsScreen = ({ navigation }) => {
       </View>
       <View style={styles.info}>
         <Text style={styles.name} numberOfLines={1}>
-          {item.fromName || "SafeZone User"}
+          {item.fromName || "Ora User"}
         </Text>
         <Text style={styles.sub}>wants to add you as a friend</Text>
       </View>

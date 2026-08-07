@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   FlatList,
   KeyboardAvoidingView,
+  Linking, // NAYA: Link open karne ke liye
   Platform,
   StyleSheet,
   Text,
@@ -21,6 +22,31 @@ import { useChatStore } from "../store/useChatStore";
 
 const EMPTY_MESSAGES = [];
 
+// NAYA: URL ko detect karke clickable link banane wala function
+const renderTextWithLinks = (text, isMe) => {
+  if (!text) return null;
+  const urlRegex = /(https?:\/\/[^\s]+)/g;
+  const parts = text.split(urlRegex);
+
+  return parts.map((part, index) => {
+    if (part.match(urlRegex)) {
+      return (
+        <Text
+          key={index}
+          style={{
+            color: "#2563EB", // Blue color for links
+            textDecorationLine: "underline",
+          }}
+          onPress={() => Linking.openURL(part)}
+        >
+          {part}
+        </Text>
+      );
+    }
+    return <Text key={index}>{part}</Text>;
+  });
+};
+
 const GroupChatScreen = ({ route, navigation }) => {
   const { groupId, groupName } = route.params || {};
   const [inputText, setInputText] = useState("");
@@ -31,11 +57,6 @@ const GroupChatScreen = ({ route, navigation }) => {
   const memberCount = conversation?.memberIds?.length || 0;
   const liveGroupName = conversation?.name || groupName || "Group";
 
-  // FIX: pehle ye kabhi call hi nahi hota tha — isliye group chat khol kar
-  // dekhne ke baad bhi Home screen par green dot / unread count kabhi
-  // clear nahi hota tha. Ab direct ChatScreen jaisa hi behavior hai:
-  // chat active hote hi unread turant 0 ho jayega, aur jab tak chat khuli
-  // hai tab tak naye aane wale group messages unread me count nahi honge.
   const setActiveConversation = useChatStore((s) => s.setActiveConversation);
   const markConversationRead = useChatStore((s) => s.markConversationRead);
 
@@ -62,7 +83,6 @@ const GroupChatScreen = ({ route, navigation }) => {
     };
   }, [groupId]);
 
-  // Agar chat khuli hi hai aur usi waqt naya group message aaya, use bhi turant read mark karo
   useEffect(() => {
     if (!groupId) return;
     markConversationRead(groupId);
@@ -106,7 +126,8 @@ const GroupChatScreen = ({ route, navigation }) => {
               isMe ? styles.myText : styles.otherText,
             ]}
           >
-            {item.text}
+            {/* NAYA: Yahan humne helper function use kiya hai */}
+            {renderTextWithLinks(item.text, isMe)}
           </Text>
           <Text
             style={[styles.timeText, isMe ? styles.myTime : styles.otherTime]}
@@ -124,7 +145,6 @@ const GroupChatScreen = ({ route, navigation }) => {
         style={styles.container}
         behavior={Platform.OS === "ios" ? "padding" : "height"}
       >
-        {/* ENTIRE HEADER IS NOW CLICKABLE */}
         <TouchableOpacity
           style={styles.header}
           activeOpacity={0.7}
@@ -197,7 +217,6 @@ const GroupChatScreen = ({ route, navigation }) => {
 const styles = StyleSheet.create({
   safeArea: { flex: 1, backgroundColor: "#E2E8F0" },
   container: { flex: 1, backgroundColor: "#F1F5F9" },
-
   header: {
     minHeight: 65,
     flexDirection: "row",
@@ -233,12 +252,10 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-
   chatArea: { paddingHorizontal: 14, paddingTop: 16, paddingBottom: 18 },
   messageRow: { width: "100%", flexDirection: "row", marginBottom: 8 },
   messageRowMe: { justifyContent: "flex-end" },
   messageRowOther: { justifyContent: "flex-start" },
-
   bubble: {
     maxWidth: "80%",
     paddingHorizontal: 14,
@@ -249,7 +266,6 @@ const styles = StyleSheet.create({
   },
   myBubble: { backgroundColor: "#DCF8C6", borderTopRightRadius: 4 },
   otherBubble: { backgroundColor: "#FFFFFF", borderTopLeftRadius: 4 },
-
   senderName: {
     fontSize: 12,
     fontWeight: "bold",
@@ -262,7 +278,6 @@ const styles = StyleSheet.create({
   timeText: { fontSize: 10, marginTop: 4, textAlign: "right" },
   myTime: { color: "#64748B" },
   otherTime: { color: "#94A3B8" },
-
   inputArea: {
     flexDirection: "row",
     alignItems: "flex-end",
