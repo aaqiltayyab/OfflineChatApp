@@ -1,8 +1,9 @@
-import { Feather } from "@expo/vector-icons";
+import { Feather, MaterialCommunityIcons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useFocusEffect } from "@react-navigation/native";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   Alert,
   Animated,
   Dimensions,
@@ -18,8 +19,12 @@ import {
   Vibration,
   View,
 } from "react-native";
+import { NetworkInfo } from "react-native-network-info";
+import QRCode from "react-native-qrcode-svg";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { subscribeOnPeersUpdates } from "react-native-wifi-p2p";
+import { getLocalIdentity } from "../services/identityService";
+import { startLanDiscovery } from "../services/lanDiscoveryService";
 
 import {
   broadcastSOSNearby,
@@ -53,18 +58,21 @@ import { useSOSStore } from "../store/useSOSStore";
 
 const { width } = Dimensions.get("window");
 const SOS_COOLDOWN_MS = 30000;
-const TAB_COUNT = 3; // Chats, Discover, SOS  (Requests ab Chats ke andar hai)
+const TAB_COUNT = 3;
 const TAB_WIDTH = width / TAB_COUNT;
 
 const HomeScreen = ({ navigation }) => {
   const [activeTabIndex, setActiveTabIndex] = useState(0);
   const [reqTab, setReqTab] = useState("received");
-  const [chatTab, setChatTab] = useState("friends"); // "friends" | "groups" | "requests"
+  const [chatTab, setChatTab] = useState("friends");
   const [isAdmin, setIsAdmin] = useState(false);
 
   const [sosChooseVisible, setSosChooseVisible] = useState(false);
   const [sosSending, setSosSending] = useState(false);
   const lastSosSentAtRef = useRef(0);
+
+  const [qrVisible, setQrVisible] = useState(false);
+  const [qrPayload, setQrPayload] = useState(null);
 
   const scrollViewRef = useRef(null);
   const slideAnim = useRef(new Animated.Value(0)).current;
@@ -100,8 +108,6 @@ const HomeScreen = ({ navigation }) => {
   );
   const sosUnreadCount = sosList.filter((a) => !a.read).length;
 
-  // Chats tab ka top badge ab dono cheeze count karta hai — unread messages
-  // + pending friend requests — kyunki Requests ab isi tab ke andar hai.
   const chatsTabBadgeCount = totalUnread + pendingRequests.length;
 
   const [devices, setDevices] = useState([]);
@@ -127,6 +133,16 @@ const HomeScreen = ({ navigation }) => {
       const cached = await primePeerNameCache();
       if (mounted) setPeerNames((prev) => ({ ...cached, ...prev }));
 
+      try {
+        const me = await getLocalIdentity();
+        const ip = await NetworkInfo.getIPV4Address();
+        if (mounted) {
+          setQrPayload(
+            JSON.stringify({ peerId: me.id, name: me.name, ip, port: 6000 }),
+          );
+        }
+      } catch (error) {}
+
       const permission = await requestWifiPermissions();
       if (!permission) return;
 
@@ -136,10 +152,8 @@ const HomeScreen = ({ navigation }) => {
       if (typeof startChatConnection === "function")
         await startChatConnection();
 
-      // NAYA: App open hote hi (har baar) current location le kar
-      // sabhi online contacts ko bhej do. Android + iOS dono pe same
-      // code chalta hai (expo-location cross-platform hai) — koi
-      // alag build ya platform-check nahi chahiye.
+      startLanDiscovery();
+
       if (mounted && typeof shareCurrentLocationWithContacts === "function") {
         shareCurrentLocationWithContacts().catch(() => {});
       }
@@ -242,7 +256,7 @@ const HomeScreen = ({ navigation }) => {
     };
 
     runDiscovery();
-    autoScanTimerRef.current = setInterval(runDiscovery, 4000);
+    autoScanTimerRef.current = setInterval(runDiscovery, 1500);
 
     return () => {
       cancelled = true;
@@ -481,11 +495,6 @@ const HomeScreen = ({ navigation }) => {
     }
   };
 
-  // "Nearby" ab sirf strangers tak seemit nahi — isme Friends + Groups
-  // dono bhi included hain (dono functions ek sath call ho rahe hain).
-  // "My Contacts & Groups" button (handleSOSToContacts) jaan-boojh kar
-  // isse alag rakha hai — wo sirf friends/groups tak hi jaata hai,
-  // Nearby broadcast nahi karta.
   const handleSOSNearby = async () => {
     setSosChooseVisible(false);
     setSosSending(true);
@@ -522,8 +531,6 @@ const HomeScreen = ({ navigation }) => {
     navigation.navigate("SOSDetail", { alertId });
   };
 
-  // Requests content ab yahan ek reusable function ban gaya hai, kyunki
-  // ye ab Chats tab ke andar teesre sub-tab ke roop me render hota hai.
   const renderRequestsContent = () => (
     <View style={{ flex: 1 }}>
       <View style={styles.subTabs}>
@@ -735,7 +742,6 @@ const HomeScreen = ({ navigation }) => {
         showsHorizontalScrollIndicator={false}
         onMomentumScrollEnd={onMomentumScrollEnd}
       >
-        {/* TAB 1: CHATS (ab Friends, Groups, Requests teeno yahan hain) */}
         <View style={{ width }}>
           <View style={styles.subTabs}>
             <Pressable
@@ -943,7 +949,6 @@ const HomeScreen = ({ navigation }) => {
           {chatTab === "requests" && renderRequestsContent()}
         </View>
 
-        {/* TAB 2: DISCOVER */}
         <View style={{ width }}>
           <View style={styles.scanSection}>
             {isScanning ? (
@@ -1060,7 +1065,6 @@ const HomeScreen = ({ navigation }) => {
           />
         </View>
 
-        {/* TAB 3: SOS */}
         <View style={{ width }}>
           <FlatList
             data={sosList}
@@ -1136,7 +1140,14 @@ const HomeScreen = ({ navigation }) => {
         </View>
       </ScrollView>
 
-      {/* SOS floating button */}
+      <TouchableOpacity
+        style={styles.qrFab}
+        onPress={() => setQrVisible(true)}
+        activeOpacity={0.85}
+      >
+        <MaterialCommunityIcons name="qrcode" size={24} color="#fff" />
+      </TouchableOpacity>
+
       <TouchableOpacity
         style={styles.sosButton}
         onPress={handleSOSPress}
@@ -1150,7 +1161,6 @@ const HomeScreen = ({ navigation }) => {
         )}
       </TouchableOpacity>
 
-      {/* Popup — choose target */}
       <Modal
         visible={sosChooseVisible}
         transparent
@@ -1192,6 +1202,64 @@ const HomeScreen = ({ navigation }) => {
               onPress={() => setSosChooseVisible(false)}
             >
               <Text style={styles.sosCancelText}>Cancel</Text>
+            </TouchableOpacity>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <Modal
+        visible={qrVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setQrVisible(false)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setQrVisible(false)}
+        >
+          <Pressable style={styles.qrBox} onPress={() => {}}>
+            <Text style={styles.qrTitle}>Connect Instantly</Text>
+            <Text style={styles.qrSub}>Share your code or scan a friend's</Text>
+
+            <View style={styles.qrCodeWrap}>
+              {qrPayload ? (
+                <QRCode
+                  value={qrPayload}
+                  size={190}
+                  color="#0F172A"
+                  backgroundColor="#FFFFFF"
+                />
+              ) : (
+                <ActivityIndicator size="small" color="#3B82F6" />
+              )}
+            </View>
+
+            <View style={styles.qrStatusPill}>
+              <View style={styles.qrStatusDot} />
+              <Text style={styles.qrStatusText}>Visible to nearby devices</Text>
+            </View>
+
+            <TouchableOpacity
+              style={styles.qrScanBtn}
+              onPress={() => {
+                setQrVisible(false);
+                navigation.navigate("QRScan");
+              }}
+            >
+              <Feather
+                name="camera"
+                size={18}
+                color="#fff"
+                style={{ marginRight: 6 }}
+              />
+              <Text style={styles.qrScanBtnText}>Scan a Friend's Code</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.qrCloseBtn}
+              onPress={() => setQrVisible(false)}
+            >
+              <Text style={styles.qrCloseText}>Close</Text>
             </TouchableOpacity>
           </Pressable>
         </Pressable>
@@ -1468,13 +1536,30 @@ const styles = StyleSheet.create({
   },
   emptySubText: { fontSize: 12, color: "#94A3B8", marginTop: 4 },
 
+  qrFab: {
+    position: "absolute",
+    right: 20,
+    bottom: 110,
+    width: 50,
+    height: 50,
+    borderRadius: 25,
+    backgroundColor: "#3B82F6",
+    alignItems: "center",
+    justifyContent: "center",
+    elevation: 6,
+    shadowColor: "#3B82F6",
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.4,
+    shadowRadius: 6,
+  },
+
   sosButton: {
     position: "absolute",
     right: 20,
-    bottom: 28,
-    width: 58,
-    height: 58,
-    borderRadius: 29,
+    bottom: 50,
+    width: 50,
+    height: 50,
+    borderRadius: 25,
     backgroundColor: "#EF4444",
     alignItems: "center",
     justifyContent: "center",
@@ -1529,6 +1614,57 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   sosCancelText: { color: "#94A3B8", fontWeight: "700", fontSize: 13 },
+
+  qrBox: {
+    backgroundColor: "#FFFFFF",
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    padding: 24,
+    paddingBottom: 34,
+    alignItems: "center",
+  },
+  qrTitle: { fontSize: 18, fontWeight: "900", color: "#0F172A" },
+  qrSub: { fontSize: 12, color: "#64748B", marginTop: 4, marginBottom: 18 },
+  qrCodeWrap: {
+    width: 220,
+    height: 220,
+    borderRadius: 20,
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  qrStatusPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#ECFDF5",
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 20,
+    marginTop: 18,
+  },
+  qrStatusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: "#22C55E",
+    marginRight: 7,
+  },
+  qrStatusText: { fontSize: 11, color: "#16A34A", fontWeight: "700" },
+  qrScanBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#0F172A",
+    width: "100%",
+    height: 50,
+    borderRadius: 25,
+    marginTop: 22,
+  },
+  qrScanBtnText: { color: "#fff", fontWeight: "800", fontSize: 14 },
+  qrCloseBtn: { marginTop: 14, paddingVertical: 8 },
+  qrCloseText: { color: "#94A3B8", fontWeight: "700", fontSize: 13 },
 });
 
 export default HomeScreen;

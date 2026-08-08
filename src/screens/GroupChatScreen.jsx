@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   FlatList,
   KeyboardAvoidingView,
-  Linking, // NAYA: Link open karne ke liye
+  Linking,
   Platform,
   StyleSheet,
   Text,
@@ -11,7 +11,10 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import {
+  SafeAreaView,
+  useSafeAreaInsets,
+} from "react-native-safe-area-context";
 
 import {
   flushOutbox,
@@ -22,19 +25,17 @@ import { useChatStore } from "../store/useChatStore";
 
 const EMPTY_MESSAGES = [];
 
-// NAYA: URL ko detect karke clickable link banane wala function
 const renderTextWithLinks = (text, isMe) => {
   if (!text) return null;
   const urlRegex = /(https?:\/\/[^\s]+)/g;
   const parts = text.split(urlRegex);
-
   return parts.map((part, index) => {
     if (part.match(urlRegex)) {
       return (
         <Text
           key={index}
           style={{
-            color: "#2563EB", // Blue color for links
+            color: isMe ? "#BFDBFE" : "#38BDF8",
             textDecorationLine: "underline",
           }}
           onPress={() => Linking.openURL(part)}
@@ -51,6 +52,7 @@ const GroupChatScreen = ({ route, navigation }) => {
   const { groupId, groupName } = route.params || {};
   const [inputText, setInputText] = useState("");
   const flatListRef = useRef(null);
+  const insets = useSafeAreaInsets();
 
   const conversation = useChatStore((s) => s.conversations[groupId]);
   const messages = conversation?.messages || EMPTY_MESSAGES;
@@ -62,7 +64,6 @@ const GroupChatScreen = ({ route, navigation }) => {
 
   useEffect(() => {
     let mounted = true;
-
     const init = async () => {
       if (!groupId || !mounted) return;
       setActiveConversation(groupId);
@@ -126,7 +127,6 @@ const GroupChatScreen = ({ route, navigation }) => {
               isMe ? styles.myText : styles.otherText,
             ]}
           >
-            {/* NAYA: Yahan humne helper function use kiya hai */}
             {renderTextWithLinks(item.text, isMe)}
           </Text>
           <Text
@@ -140,10 +140,10 @@ const GroupChatScreen = ({ route, navigation }) => {
   };
 
   return (
-    <SafeAreaView style={styles.safeArea} edges={["top", "bottom"]}>
+    <SafeAreaView style={styles.safeArea} edges={["top"]}>
       <KeyboardAvoidingView
         style={styles.container}
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
         <TouchableOpacity
           style={styles.header}
@@ -159,7 +159,7 @@ const GroupChatScreen = ({ route, navigation }) => {
             style={styles.backButton}
             onPress={() => navigation.goBack()}
           >
-            <Feather name="arrow-left" size={24} color="#0F172A" />
+            <Feather name="arrow-left" size={24} color="#F8FAFC" />
           </TouchableOpacity>
           <View style={styles.headerAvatar}>
             <Feather name="users" size={20} color="#FFFFFF" />
@@ -173,7 +173,7 @@ const GroupChatScreen = ({ route, navigation }) => {
             </Text>
           </View>
           <View style={styles.settingsIcon}>
-            <Feather name="more-vertical" size={24} color="#0F172A" />
+            <Feather name="more-vertical" size={24} color="#94A3B8" />
           </View>
         </TouchableOpacity>
 
@@ -186,14 +186,19 @@ const GroupChatScreen = ({ route, navigation }) => {
           showsVerticalScrollIndicator={false}
         />
 
-        <View style={styles.inputArea}>
+        <View
+          style={[
+            styles.inputArea,
+            { paddingBottom: Math.max(insets.bottom, 10) },
+          ]}
+        >
           <View style={styles.inputContainer}>
             <TextInput
               style={styles.input}
               value={inputText}
               onChangeText={setInputText}
               placeholder="Message..."
-              placeholderTextColor="#94A3B8"
+              placeholderTextColor="#64748B"
               multiline
               maxLength={2000}
             />
@@ -215,17 +220,16 @@ const GroupChatScreen = ({ route, navigation }) => {
 };
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: "#E2E8F0" },
-  container: { flex: 1, backgroundColor: "#F1F5F9" },
+  safeArea: { flex: 1, backgroundColor: "#0B1120" },
+  container: { flex: 1, backgroundColor: "#0B1120" },
   header: {
-    minHeight: 65,
+    minHeight: 64,
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "#FFFFFF",
+    backgroundColor: "#111827",
     paddingHorizontal: 10,
     borderBottomWidth: 1,
-    borderBottomColor: "#E2E8F0",
-    elevation: 2,
+    borderBottomColor: "#1E293B",
   },
   backButton: {
     width: 40,
@@ -244,8 +248,8 @@ const styles = StyleSheet.create({
     marginRight: 12,
   },
   headerInfo: { flex: 1, justifyContent: "center" },
-  headerTitle: { fontSize: 18, fontWeight: "bold", color: "#0F172A" },
-  headerStatusText: { fontSize: 13, color: "#64748B", marginTop: 2 },
+  headerTitle: { fontSize: 18, fontWeight: "bold", color: "#F8FAFC" },
+  headerStatusText: { fontSize: 13, color: "#94A3B8", marginTop: 2 },
   settingsIcon: {
     width: 40,
     height: 40,
@@ -262,45 +266,52 @@ const styles = StyleSheet.create({
     paddingTop: 8,
     paddingBottom: 6,
     borderRadius: 16,
-    elevation: 1,
   },
-  myBubble: { backgroundColor: "#DCF8C6", borderTopRightRadius: 4 },
-  otherBubble: { backgroundColor: "#FFFFFF", borderTopLeftRadius: 4 },
+  myBubble: { backgroundColor: "#2563EB", borderTopRightRadius: 4 },
+  otherBubble: {
+    backgroundColor: "#1E293B",
+    borderTopLeftRadius: 4,
+    borderWidth: 1,
+    borderColor: "#334155",
+  },
   senderName: {
     fontSize: 12,
     fontWeight: "bold",
-    color: "#2563EB",
+    color: "#38BDF8",
     marginBottom: 4,
   },
   messageText: { fontSize: 15, lineHeight: 22 },
-  myText: { color: "#1E293B" },
-  otherText: { color: "#1E293B" },
+  myText: { color: "#FFFFFF" },
+  otherText: { color: "#E2E8F0" },
   timeText: { fontSize: 10, marginTop: 4, textAlign: "right" },
-  myTime: { color: "#64748B" },
-  otherTime: { color: "#94A3B8" },
+  myTime: { color: "#DBEAFE" },
+  otherTime: { color: "#64748B" },
   inputArea: {
     flexDirection: "row",
     alignItems: "flex-end",
-    backgroundColor: "#F0F0F0",
+    backgroundColor: "#111827",
     paddingHorizontal: 8,
-    paddingVertical: 8,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: "#1E293B",
   },
   inputContainer: {
     flex: 1,
     minHeight: 46,
     maxHeight: 120,
-    backgroundColor: "#FFFFFF",
+    backgroundColor: "#1E293B",
     borderRadius: 24,
     paddingHorizontal: 16,
     justifyContent: "center",
     marginRight: 8,
-    elevation: 1,
+    borderWidth: 1,
+    borderColor: "#334155",
   },
   input: {
     minHeight: 40,
     maxHeight: 105,
     fontSize: 16,
-    color: "#1E293B",
+    color: "#F8FAFC",
     paddingVertical: 10,
   },
   sendButton: {
@@ -310,9 +321,8 @@ const styles = StyleSheet.create({
     backgroundColor: "#10B981",
     alignItems: "center",
     justifyContent: "center",
-    elevation: 2,
   },
-  sendDisabled: { backgroundColor: "#94A3B8", elevation: 0 },
+  sendDisabled: { backgroundColor: "#334155" },
 });
 
 export default GroupChatScreen;

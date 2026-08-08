@@ -20,12 +20,8 @@ let initialized = false;
 let initializingPromise = null;
 let discovering = false;
 
-// NAYA: har call par native discovery restart karne ke liye throttle —
-// warna pehle 'discovering' flag hamesha true reh jaata tha aur agli
-// har Scan press sirf purani cached list padhti thi, naya discovery
-// kabhi shuru hi nahi hota tha (isliye paas wale devices bhi nahi milte the).
 let lastDiscoveryCallAt = 0;
-const MIN_DISCOVERY_INTERVAL_MS = 3500;
+const MIN_DISCOVERY_INTERVAL_MS = 1500;
 
 let peersSubscription = null;
 let connectionSubscription = null;
@@ -159,13 +155,10 @@ export const subscribeToConnectionInfo = (callback) => {
 /* ============================================================
    DISCOVERY
 
-   FIX: pehle jab tak `discovering` true tha, ye function kabhi dobara
-   startDiscoveringPeers() call hi nahi karta tha — sirf purani cached
-   getAvailablePeers() list return karta tha. Android ka native discovery
-   khud ~30s baad ruk jaata hai, isliye pehli scan ke baad koi naya
-   (bilkul paas wala) device kabhi nahi milta tha, chahe kitni baar
-   "Scan" dabao. Ab har call par (max har 3.5s me ek baar) native
-   discovery ko dobara zinda (restart) kiya jaata hai.
+   Native discovery restart hoti hai har MIN_DISCOVERY_INTERVAL_MS
+   par (non-blocking), aur getAvailablePeers() turant call hoti hai
+   bina kisi extra wait ke — isse scan Bluetooth jaisa continuous
+   aur fast feel deta hai.
 ============================================================ */
 
 export const discoverDevices = async () => {
@@ -176,14 +169,8 @@ export const discoverDevices = async () => {
         const now = Date.now();
         if (now - lastDiscoveryCallAt > MIN_DISCOVERY_INTERVAL_MS) {
             lastDiscoveryCallAt = now;
-            try {
-                await startDiscoveringPeers();
-            } catch (error) {
-                // Android kabhi kabhi "System is busy" jaisi error deta hai agar
-                // discovery already chal rahi ho — usko ignore karo, harmless hai.
-            }
+            startDiscoveringPeers().catch(() => { });
             discovering = true;
-            await sleep(500);
         }
 
         try {
@@ -220,6 +207,12 @@ export const getNearbyDevices = async () => {
 
 /* ============================================================
    CONNECT
+
+   Connect se pehle ek chhota discovery burst diya jaata hai taaki
+   OS ke paas us device address ka fresh/valid reference ho — warna
+   discovery band ho chuki screen (jaise Home/Chat tab) se connect
+   karne par silent timeout ho jaata tha, jisse rejected-list se
+   dobara friend request bhejna fail ho raha tha.
 ============================================================ */
 
 export const connectToDevice = async (deviceAddress) => {
@@ -230,6 +223,11 @@ export const connectToDevice = async (deviceAddress) => {
     try {
         const ready = await initWiFiDirect();
         if (!ready) return { success: false, status: "wifi_not_ready" };
+
+        try {
+            await startDiscoveringPeers();
+            await sleep(800);
+        } catch (error) { }
 
         await connect(deviceAddress);
 

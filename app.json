@@ -6,12 +6,12 @@
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
-    "jsEngine": "hermes",
     "assetBundlePatterns": ["**/*"],
     "ios": {
       "supportsTablet": true,
       "infoPlist": {
-        "NSLocationWhenInUseUsageDescription": "Ora needs your location to include it in SOS alerts."
+        "NSLocationWhenInUseUsageDescription": "Ora needs your location to include it in SOS alerts.",
+        "NSPhotoLibraryAddUsageDescription": "Ora needs access to save your QR code to your photo library."
       }
     },
     "android": {
@@ -30,7 +30,11 @@
         "ACCESS_FINE_LOCATION",
         "NEARBY_WIFI_DEVICES",
         "FOREGROUND_SERVICE",
-        "WAKE_LOCK"
+        "WAKE_LOCK",
+        "CAMERA",
+        "READ_MEDIA_IMAGES",
+        "READ_EXTERNAL_STORAGE",
+        "WRITE_EXTERNAL_STORAGE"
       ]
     },
     "web": {
@@ -41,7 +45,11 @@
         "expo-build-properties",
         {
           "android": {
-            "minSdkVersion": 24
+            "minSdkVersion": 24,
+            "jsEngine": "hermes"
+          },
+          "ios": {
+            "jsEngine": "hermes"
           }
         }
       ],
@@ -49,6 +57,28 @@
         "expo-location",
         {
           "locationAlwaysAndWhenInUsePermission": "Allow Ora to use your location to include it in SOS alerts."
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Ora needs camera access to scan QR codes.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Ora needs access to your photos so you can pick a QR code image to scan."
+        }
+      ],
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Ora needs access to save your QR code to your photo gallery.",
+          "savePhotosPermission": "Ora needs access to save your QR code to your photo gallery.",
+          "isAccessMediaLocationEnabled": false
         }
       ],
       [
@@ -62,7 +92,7 @@
     ],
     "extra": {
       "eas": {
-        "projectId": "7255e397-d348-43cc-9831-cf928a25eb04"
+        "projectId": "a661c507-86cd-4dc1-8794-b5221357578c"
       }
     }
   }

@@ -415,7 +415,12 @@ export const startChatConnection = async () => {
     } catch (error) { return false; }
 };
 
-export const connectAndRequestFriend = async (deviceAddress) => await connectTcpClient({ deviceAddress, autoRequest: true });
+export const connectAndRequestFriend = async (deviceAddress) => {
+    return await new Promise((resolve) => {
+        friendRequestQueue.push({ deviceAddress, resolve });
+        processFriendRequestQueue();
+    });
+};
 
 export const cancelFriendRequest = async (identifier) => {
     try { await useContactStore.getState().removeSentRequest(identifier); return true; } catch (e) { return false; }
@@ -754,4 +759,39 @@ export const shutdownSocketService = () => {
     try { server?.close(); } catch { }
     server = null;
     useChatStore.getState().setConnectionStatus(false);
+};
+
+
+const friendRequestQueue = [];
+let queueProcessing = false;
+
+const processFriendRequestQueue = async () => {
+    if (queueProcessing) return;
+    queueProcessing = true;
+    while (friendRequestQueue.length) {
+        const job = friendRequestQueue.shift();
+        const result = await connectTcpClient({ deviceAddress: job.deviceAddress, autoRequest: true });
+        job.resolve(result);
+        await new Promise((r) => setTimeout(r, 1500));
+    }
+    queueProcessing = false;
+};
+
+export const connectViaLan = async (host, opts = {}) => {
+    return await new Promise((resolve) => {
+        let settled = false;
+        const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            resolve(value);
+        };
+        const socket = TcpSocket.createConnection({ port: TCP_PORT, host }, async () => {
+            attachSocket(socket, { deviceAddress: opts.deviceAddress || host, autoRequest: Boolean(opts.autoRequest) });
+            const me = await getLocalIdentity();
+            writePacket(socket, { type: "hello", peerId: me.id, name: me.name });
+            finish(true);
+        });
+        socket.on("error", () => finish(false));
+        socket.on("close", () => finish(false));
+    });
 };

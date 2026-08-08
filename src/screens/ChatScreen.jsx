@@ -4,7 +4,7 @@ import {
   Alert,
   FlatList,
   KeyboardAvoidingView,
-  Linking, // NAYA: Link detect karne ke liye
+  Linking,
   Platform,
   StyleSheet,
   Text,
@@ -12,7 +12,10 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import {
+  SafeAreaView,
+  useSafeAreaInsets,
+} from "react-native-safe-area-context";
 
 import {
   connectAndRequestFriend,
@@ -30,23 +33,20 @@ const EMPTY_MESSAGES = [];
 const STATUS_META = {
   online: { color: "#22C55E", label: "Online" },
   offline: { color: "#F59E0B", label: "Nearby" },
-  out_of_range: { color: "#94A3B8", label: "Out of range" },
+  out_of_range: { color: "#64748B", label: "Out of range" },
 };
 
-// NAYA: URL ko detect karke clickable banane wala function
 const renderTextWithLinks = (text, isMe) => {
   if (!text) return null;
   const urlRegex = /(https?:\/\/[^\s]+)/g;
   const parts = text.split(urlRegex);
-
   return parts.map((part, index) => {
     if (part.match(urlRegex)) {
       return (
         <Text
           key={index}
           style={{
-            // isMe bubble dark blue hota hai isliye wahan link light blue rakha hai
-            color: isMe ? "#BFDBFE" : "#2563EB",
+            color: isMe ? "#BFDBFE" : "#38BDF8",
             textDecorationLine: "underline",
           }}
           onPress={() => Linking.openURL(part)}
@@ -63,6 +63,7 @@ const ChatScreen = ({ route, navigation }) => {
   const { peerId, contactName } = route.params || {};
   const [inputText, setInputText] = useState("");
   const flatListRef = useRef(null);
+  const insets = useSafeAreaInsets();
 
   const loadMessages = useChatStore((s) => s.loadMessages);
   const isLoaded = useChatStore((s) => s.isLoaded);
@@ -100,7 +101,7 @@ const ChatScreen = ({ route, navigation }) => {
       try {
         const nearby = await getNearbyDevices();
         if (mounted) syncPresenceFromScan(nearby);
-      } catch {}
+      } catch (error) {}
     }, 5000);
 
     return () => {
@@ -120,16 +121,14 @@ const ChatScreen = ({ route, navigation }) => {
     if (!text || !peerId || isUnfriended) return;
     setInputText("");
     sendDirectMessage(peerId, text, contact?.deviceName || contactName);
-    setTimeout(() => {
-      flatListRef.current?.scrollToEnd({ animated: true });
-    }, 100);
+    setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
   };
 
   const handleOptions = () => {
     if (isUnfriended) return;
     Alert.alert(
       "Unfriend User",
-      `Are you sure you want to unfriend ${contact?.deviceName || contactName}? You will not be able to send them messages.`,
+      `Are you sure you want to unfriend ${contact?.deviceName || contactName}?`,
       [
         { text: "Cancel", style: "cancel" },
         {
@@ -137,16 +136,12 @@ const ChatScreen = ({ route, navigation }) => {
           style: "destructive",
           onPress: async () => {
             try {
-              if (unfriendUser) {
-                await unfriendUser(
-                  peerId,
-                  contact?.deviceAddress,
-                  contact?.deviceName || contactName,
-                );
-              }
-            } catch (error) {
-              console.error("Failed to unfriend:", error);
-            }
+              await unfriendUser(
+                peerId,
+                contact?.deviceAddress,
+                contact?.deviceName || contactName,
+              );
+            } catch (error) {}
           },
         },
       ],
@@ -191,7 +186,7 @@ const ChatScreen = ({ route, navigation }) => {
       >
         {!isMe && (
           <View style={styles.smallAvatar}>
-            <Feather name="user" size={13} color="#64748B" />
+            <Feather name="user" size={13} color="#94A3B8" />
           </View>
         )}
         <View
@@ -203,7 +198,6 @@ const ChatScreen = ({ route, navigation }) => {
               isMe ? styles.myText : styles.otherText,
             ]}
           >
-            {/* NAYA: Yahan helper function add kiya hai */}
             {renderTextWithLinks(item.text, isMe)}
           </Text>
           <View style={styles.messageMeta}>
@@ -216,7 +210,7 @@ const ChatScreen = ({ route, navigation }) => {
               <Feather
                 name={item.status === "pending" ? "clock" : "check"}
                 size={11}
-                color={item.status === "pending" ? "#DBEAFE" : "#BFDBFE"}
+                color={item.status === "pending" ? "#93C5FD" : "#93C5FD"}
                 style={{ marginLeft: 4 }}
               />
             )}
@@ -229,9 +223,9 @@ const ChatScreen = ({ route, navigation }) => {
   const EmptyChat = () => (
     <View style={styles.emptyContainer}>
       <View style={styles.emptyIcon}>
-        <Feather name="lock" size={28} color="#2563EB" />
+        <Feather name="lock" size={28} color="#38BDF8" />
       </View>
-      <Text style={styles.emptyTitle}>Secure Chat</Text>
+      <Text style={styles.emptyTitle}>Secure Mesh Chat</Text>
       <Text style={styles.emptySubtitle}>
         Your messages are stored locally and synced when your friend is online.
       </Text>
@@ -239,27 +233,24 @@ const ChatScreen = ({ route, navigation }) => {
   );
 
   return (
-    <SafeAreaView
-      style={styles.safeArea}
-      edges={["top", "left", "right", "bottom"]}
-    >
+    <SafeAreaView style={styles.safeArea} edges={["top"]}>
       <KeyboardAvoidingView
         style={styles.container}
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
-        keyboardVerticalOffset={Platform.OS === "ios" ? 0 : 20}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        keyboardVerticalOffset={Platform.OS === "ios" ? 0 : 0}
       >
         <View style={styles.header}>
           <TouchableOpacity
             style={styles.backButton}
             onPress={() => navigation.goBack()}
           >
-            <Feather name="arrow-left" size={22} color="#0F172A" />
+            <Feather name="arrow-left" size={22} color="#F8FAFC" />
           </TouchableOpacity>
           <TouchableOpacity style={styles.headerAvatar} onPress={handleOptions}>
             <Feather
               name="user"
               size={19}
-              color={isUnfriended ? "#94A3B8" : "#2563EB"}
+              color={isUnfriended ? "#64748B" : "#38BDF8"}
             />
           </TouchableOpacity>
           <TouchableOpacity
@@ -291,7 +282,7 @@ const ChatScreen = ({ route, navigation }) => {
               style={styles.headerOptions}
               onPress={handleOptions}
             >
-              <Feather name="more-vertical" size={20} color="#64748B" />
+              <Feather name="more-vertical" size={20} color="#94A3B8" />
             </TouchableOpacity>
           )}
         </View>
@@ -301,7 +292,7 @@ const ChatScreen = ({ route, navigation }) => {
             <Feather
               name="info"
               size={14}
-              color="#B45309"
+              color="#FBBF24"
               style={{ marginRight: 6 }}
             />
             <Text style={styles.unfriendedBannerText}>
@@ -329,7 +320,12 @@ const ChatScreen = ({ route, navigation }) => {
         />
 
         {isUnfriended ? (
-          <View style={styles.unfriendedActionArea}>
+          <View
+            style={[
+              styles.unfriendedActionArea,
+              { paddingBottom: Math.max(insets.bottom, 16) },
+            ]}
+          >
             <TouchableOpacity
               style={styles.reAddBtn}
               onPress={handleReAddFriend}
@@ -352,16 +348,21 @@ const ChatScreen = ({ route, navigation }) => {
                 <Feather
                   name={contact?.status === "offline" ? "wifi" : "wifi-off"}
                   size={14}
-                  color="#64748B"
+                  color="#94A3B8"
                 />
                 <Text style={styles.offlineText}>
                   {contact?.status === "offline"
-                    ? "In WiFi range but not connected — trying automatically"
-                    : "Out of range — messages will send once they're back nearby"}
+                    ? "In range but not connected — trying automatically"
+                    : "Out of range — will send once they're back nearby"}
                 </Text>
               </View>
             )}
-            <View style={styles.inputArea}>
+            <View
+              style={[
+                styles.inputArea,
+                { paddingBottom: Math.max(insets.bottom, 10) },
+              ]}
+            >
               <View style={styles.inputContainer}>
                 <TextInput
                   style={styles.input}
@@ -372,7 +373,7 @@ const ChatScreen = ({ route, navigation }) => {
                       ? "Write a message..."
                       : "In range / offline..."
                   }
-                  placeholderTextColor="#94A3B8"
+                  placeholderTextColor="#64748B"
                   multiline
                   maxLength={2000}
                   textAlignVertical="center"
@@ -398,16 +399,16 @@ const ChatScreen = ({ route, navigation }) => {
 };
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: "#F8FAFC" },
-  container: { flex: 1, backgroundColor: "#F8FAFC" },
+  safeArea: { flex: 1, backgroundColor: "#0B1120" },
+  container: { flex: 1, backgroundColor: "#0B1120" },
   header: {
-    minHeight: 67,
+    minHeight: 64,
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "#FFFFFF",
+    backgroundColor: "#111827",
     paddingHorizontal: 12,
     borderBottomWidth: 1,
-    borderBottomColor: "#E2E8F0",
+    borderBottomColor: "#1E293B",
   },
   backButton: {
     width: 40,
@@ -420,16 +421,16 @@ const styles = StyleSheet.create({
     width: 40,
     height: 40,
     borderRadius: 20,
-    backgroundColor: "#EFF6FF",
+    backgroundColor: "#1E293B",
     alignItems: "center",
     justifyContent: "center",
     marginLeft: 2,
   },
   headerInfo: { flex: 1, marginLeft: 10 },
-  headerTitle: { fontSize: 16, fontWeight: "800", color: "#0F172A" },
+  headerTitle: { fontSize: 16, fontWeight: "800", color: "#F8FAFC" },
   headerStatus: { flexDirection: "row", alignItems: "center", marginTop: 3 },
   statusDot: { width: 7, height: 7, borderRadius: 4, marginRight: 5 },
-  headerStatusText: { fontSize: 11, color: "#64748B" },
+  headerStatusText: { fontSize: 11, color: "#94A3B8" },
   headerOptions: {
     width: 40,
     height: 40,
@@ -438,22 +439,22 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   unfriendedBanner: {
-    backgroundColor: "#FEF3C7",
+    backgroundColor: "#1E1B0F",
     padding: 10,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
   },
-  unfriendedBannerText: { color: "#B45309", fontSize: 12, fontWeight: "bold" },
+  unfriendedBannerText: { color: "#FBBF24", fontSize: 12, fontWeight: "bold" },
   unfriendedActionArea: {
     padding: 16,
-    backgroundColor: "#fff",
+    backgroundColor: "#111827",
     borderTopWidth: 1,
-    borderColor: "#E2E8F0",
+    borderColor: "#1E293B",
     alignItems: "center",
   },
   reAddBtn: {
-    backgroundColor: "#2563EB",
+    backgroundColor: "#3B82F6",
     paddingHorizontal: 20,
     paddingVertical: 12,
     borderRadius: 25,
@@ -474,7 +475,7 @@ const styles = StyleSheet.create({
     width: 25,
     height: 25,
     borderRadius: 13,
-    backgroundColor: "#E2E8F0",
+    backgroundColor: "#1E293B",
     alignItems: "center",
     justifyContent: "center",
     marginRight: 6,
@@ -489,14 +490,14 @@ const styles = StyleSheet.create({
   },
   myBubble: { backgroundColor: "#2563EB", borderBottomRightRadius: 4 },
   otherBubble: {
-    backgroundColor: "#FFFFFF",
+    backgroundColor: "#1E293B",
     borderBottomLeftRadius: 4,
     borderWidth: 1,
-    borderColor: "#E2E8F0",
+    borderColor: "#334155",
   },
   messageText: { fontSize: 15, lineHeight: 21 },
   myText: { color: "#FFFFFF" },
-  otherText: { color: "#1E293B" },
+  otherText: { color: "#E2E8F0" },
   messageMeta: {
     flexDirection: "row",
     alignItems: "center",
@@ -505,7 +506,7 @@ const styles = StyleSheet.create({
   },
   timeText: { fontSize: 9 },
   myTime: { color: "#DBEAFE" },
-  otherTime: { color: "#94A3B8" },
+  otherTime: { color: "#64748B" },
   emptyContainer: {
     flex: 1,
     alignItems: "center",
@@ -516,15 +517,15 @@ const styles = StyleSheet.create({
     width: 62,
     height: 62,
     borderRadius: 31,
-    backgroundColor: "#DBEAFE",
+    backgroundColor: "#1E293B",
     alignItems: "center",
     justifyContent: "center",
     marginBottom: 13,
   },
-  emptyTitle: { fontSize: 18, fontWeight: "800", color: "#1E293B" },
+  emptyTitle: { fontSize: 18, fontWeight: "800", color: "#F8FAFC" },
   emptySubtitle: {
     textAlign: "center",
-    color: "#94A3B8",
+    color: "#64748B",
     fontSize: 12,
     lineHeight: 18,
     marginTop: 5,
@@ -532,31 +533,30 @@ const styles = StyleSheet.create({
   offlineBar: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "#F1F5F9",
+    backgroundColor: "#111827",
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderTopWidth: 1,
-    borderTopColor: "#E2E8F0",
+    borderTopColor: "#1E293B",
   },
-  offlineText: { flex: 1, fontSize: 11, color: "#64748B", marginLeft: 7 },
+  offlineText: { flex: 1, fontSize: 11, color: "#94A3B8", marginLeft: 7 },
   inputArea: {
     flexDirection: "row",
     alignItems: "flex-end",
-    backgroundColor: "#FFFFFF",
+    backgroundColor: "#111827",
     paddingHorizontal: 10,
     paddingTop: 9,
-    paddingBottom: Platform.OS === "ios" ? 9 : 8,
     borderTopWidth: 1,
-    borderTopColor: "#E2E8F0",
+    borderTopColor: "#1E293B",
   },
   inputContainer: {
     flex: 1,
     minHeight: 44,
     maxHeight: 120,
-    backgroundColor: "#F1F5F9",
+    backgroundColor: "#1E293B",
     borderRadius: 22,
     borderWidth: 1,
-    borderColor: "#CBD5E1",
+    borderColor: "#334155",
     justifyContent: "center",
     paddingHorizontal: 14,
   },
@@ -564,7 +564,7 @@ const styles = StyleSheet.create({
     minHeight: 40,
     maxHeight: 105,
     fontSize: 15,
-    color: "#1E293B",
+    color: "#F8FAFC",
     paddingTop: Platform.OS === "ios" ? 9 : 6,
     paddingBottom: Platform.OS === "ios" ? 9 : 6,
   },
@@ -577,7 +577,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     marginLeft: 8,
   },
-  sendDisabled: { backgroundColor: "#CBD5E1" },
+  sendDisabled: { backgroundColor: "#334155" },
 });
 
 export default ChatScreen;

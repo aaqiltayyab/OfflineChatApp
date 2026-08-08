@@ -13,6 +13,8 @@ import HomeScreen from "../screens/HomeScreen";
 import LandingScreen from "../screens/LandingScreen";
 import LoginScreen from "../screens/LoginScreen";
 import ProfileScreen from "../screens/ProfileScreen";
+import QRScanScreen from "../screens/QRScanScreen";
+import QRShareScreen from "../screens/QRShareScreen";
 import SignupScreen from "../screens/SignupScreen";
 import SOSDetailScreen from "../screens/SOSDetailScreen";
 
@@ -62,6 +64,8 @@ const AppNavigator = () => {
         <Stack.Screen name="AdminDashboard" component={AdminDashboard} />
         <Stack.Screen name="Signup" component={SignupScreen} />
         <Stack.Screen name="Login" component={LoginScreen} />
+        <Stack.Screen name="QRShare" component={QRShareScreen} />
+        <Stack.Screen name="QRScan" component={QRScanScreen} />
         <Stack.Screen name="Home" component={HomeScreen} />
         <Stack.Screen name="Profile" component={ProfileScreen} />
         <Stack.Screen name="Chat" component={ChatScreen} />
