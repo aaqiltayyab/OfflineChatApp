@@ -249,7 +249,6 @@ export const connectToDevice = async (deviceAddress) => {
 
         return { success: false, status: "connection_timeout" };
     } catch (error) {
-        console.error("WiFi Direct connection error:", error);
         return { success: false, status: "connection_failed", error };
     }
 };

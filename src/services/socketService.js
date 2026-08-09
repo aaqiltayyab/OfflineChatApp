@@ -1,17 +1,37 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import TcpSocket from "react-native-tcp-socket";
 import { getConnectionInfo } from "react-native-wifi-p2p";
-
 import { useChatStore } from "../store/useChatStore";
 import { useContactStore } from "../store/useContactStore";
 import { useSOSStore } from "../store/useSOSStore";
+import { decryptMessage, encryptMessage } from "../utils/messageCrypto";
+import {
+    isBleReachable,
+    sendPacketOverBLE,
+    setBlePacketDeliveryHandler,
+} from "./bleService";
 import { getLocalIdentity } from "./identityService";
 import { getCurrentLocationForSOS } from "./locationService";
 import { connectToDevice } from "./wifiService";
 
 const TCP_PORT = 6000;
 const PEER_NAME_CACHE_KEY = "@Ora_peer_name_cache_v1";
+const OUTBOX_STORAGE_KEY = "@Ora_outbox_v1";
 const DEFAULT_SOS_MESSAGE = "Emergency! I need help. Please respond.";
+const DEFAULT_SAFE_MESSAGE = "I'm safe now. No need to worry!";
+
+// --- Mesh relay config ---
+const MAX_RELAY_HOPS = 5;
+const SEEN_RELAY_TTL_MS = 2 * 60 * 1000; // 2 minutes
+const SEEN_RELAY_PRUNE_INTERVAL_MS = 30 * 1000;
+
+// --- Outbox persistence config ---
+const OUTBOX_ITEM_TTL_MS = 3 * 24 * 60 * 60 * 1000; // 3 days: drop very old pending items
+const OUTBOX_PERSIST_DEBOUNCE_MS = 400;
+
+// --- Feature 3: Auto-reconnect config ---
+const RECONNECT_BASE_DELAY_MS = 2000;   // first retry after 2s
+const RECONNECT_MAX_DELAY_MS = 30000;   // cap backoff at 30s
 
 let server = null;
 let serverStarting = false;
@@ -19,12 +39,25 @@ let connectionStarting = false;
 
 const peerSockets = new Map();
 const socketMeta = new Map();
+
+// peerId -> array of pending items (chat / control / sos / group_message / safe)
 const outbox = new Map();
+let outboxPrimed = false;
+let outboxPersistTimer = null;
+
+// Feature 3: per-peer auto-reconnect bookkeeping
+const reconnectTimers = new Map();        // peerId -> timeout handle
+const reconnectAttempts = new Map();      // peerId -> attempt count (for backoff)
+const intentionalDisconnects = new Set(); // peerId we deliberately disconnected (skip auto-reconnect)
+let autoReconnectEnabled = true;
 
 let peerNameCache = {};
 let peerNameCachePrimed = false;
 const identitySubscribers = new Set();
 const sosSubscribers = new Set();
+
+// relayId -> timestamp seen (for loop/duplicate prevention)
+const seenRelayIds = new Map();
 
 const makeId = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const getTime = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -72,6 +105,72 @@ export const subscribeToSOSAlerts = (callback) => {
     return () => sosSubscribers.delete(callback);
 };
 
+/* ============================================================
+   OUTBOX PERSISTENCE (Feature 2)
+============================================================ */
+
+const outboxMapToObject = () => {
+    const obj = {};
+    outbox.forEach((items, peerId) => {
+        if (items && items.length) obj[peerId] = items;
+    });
+    return obj;
+};
+
+const schedulePersistOutbox = () => {
+    if (outboxPersistTimer) clearTimeout(outboxPersistTimer);
+    outboxPersistTimer = setTimeout(async () => {
+        try {
+            await AsyncStorage.setItem(OUTBOX_STORAGE_KEY, JSON.stringify(outboxMapToObject()));
+        } catch (error) { }
+    }, OUTBOX_PERSIST_DEBOUNCE_MS);
+};
+
+/**
+ * Load any pending outbox items saved from a previous app session.
+ * Call this once during app startup (e.g. in App.js / root init effect).
+ */
+export const primeOutboxFromStorage = async () => {
+    if (outboxPrimed) return;
+    outboxPrimed = true;
+    try {
+        const stored = await AsyncStorage.getItem(OUTBOX_STORAGE_KEY);
+        if (!stored) return;
+        const parsed = JSON.parse(stored);
+        if (!parsed || typeof parsed !== "object") return;
+
+        const now = Date.now();
+        Object.entries(parsed).forEach(([peerId, items]) => {
+            if (!Array.isArray(items)) return;
+            const fresh = items.filter((item) => {
+                const ts = item.createdAt || 0;
+                return now - ts < OUTBOX_ITEM_TTL_MS;
+            });
+            if (fresh.length) outbox.set(peerId, fresh);
+        });
+        schedulePersistOutbox();
+    } catch (error) { }
+};
+
+const addToOutbox = (peerId, item) => {
+    const queue = outbox.get(peerId) || [];
+    queue.push(item);
+    outbox.set(peerId, queue);
+    schedulePersistOutbox();
+};
+
+const removeFromOutbox = (peerId, itemId) => {
+    const queue = outbox.get(peerId) || [];
+    const remaining = queue.filter((i) => i.id !== itemId);
+    if (remaining.length) outbox.set(peerId, remaining);
+    else outbox.delete(peerId);
+    schedulePersistOutbox();
+};
+
+/* ============================================================
+   SOCKET HELPERS
+============================================================ */
+
 const markSocketDead = (socket) => {
     if (!socket) return;
     const meta = socketMeta.get(socket);
@@ -96,6 +195,10 @@ const detachSocket = (socket) => {
     }
     socketMeta.delete(socket);
     refreshGlobalStatus();
+
+    // Feature 3: connection dropped — try to auto-reconnect unless this
+    // was an intentional close (unfriend / explicit closeConnection).
+    if (meta?.peerId) maybeScheduleReconnect(meta.peerId, meta.deviceAddress);
 };
 
 const writePacket = (socket, packet) => {
@@ -116,6 +219,181 @@ const writePacket = (socket, packet) => {
 const anySocketOnline = () => peerSockets.size > 0;
 const refreshGlobalStatus = () => useChatStore.getState().setConnectionStatus(anySocketOnline());
 export const isPeerOnline = (peerId) => peerSockets.has(peerId);
+
+/* ============================================================
+   AUTO-RECONNECT (Feature 3)
+============================================================ */
+
+const clearReconnectState = (peerId) => {
+    if (!peerId) return;
+    const timer = reconnectTimers.get(peerId);
+    if (timer) clearTimeout(timer);
+    reconnectTimers.delete(peerId);
+    reconnectAttempts.delete(peerId);
+};
+
+const scheduleReconnectAttempt = (peerId, deviceAddress) => {
+    if (reconnectTimers.has(peerId)) return; // already scheduled, don't stack timers
+
+    const attempt = reconnectAttempts.get(peerId) || 0;
+    const delay = Math.min(
+        RECONNECT_BASE_DELAY_MS * Math.pow(2, attempt),
+        RECONNECT_MAX_DELAY_MS,
+    );
+
+    const timer = setTimeout(async () => {
+        reconnectTimers.delete(peerId);
+
+        if (!autoReconnectEnabled) return;
+        if (isSocketUsable(peerSockets.get(peerId))) { clearReconnectState(peerId); return; }
+        if (!useContactStore.getState().isAlreadyContact(peerId)) { clearReconnectState(peerId); return; }
+        if (intentionalDisconnects.has(peerId)) { intentionalDisconnects.delete(peerId); clearReconnectState(peerId); return; }
+
+        const connected = await connectTcpClient({ deviceAddress, autoRequest: false });
+
+        if (connected && isSocketUsable(peerSockets.get(peerId))) {
+            clearReconnectState(peerId);
+            return;
+        }
+
+        reconnectAttempts.set(peerId, attempt + 1);
+        scheduleReconnectAttempt(peerId, deviceAddress);
+    }, delay);
+
+    reconnectTimers.set(peerId, timer);
+};
+
+const maybeScheduleReconnect = (peerId, deviceAddressFromMeta) => {
+    if (!peerId) return;
+
+    if (intentionalDisconnects.has(peerId)) {
+        intentionalDisconnects.delete(peerId);
+        clearReconnectState(peerId);
+        return;
+    }
+
+    if (!autoReconnectEnabled) return;
+    if (isSocketUsable(peerSockets.get(peerId))) return;
+
+    const contact = useContactStore.getState().contacts.find((c) => c.peerId === peerId);
+    if (!contact) return;
+
+    const deviceAddress = deviceAddressFromMeta || contact.deviceAddress;
+    if (!deviceAddress) return;
+
+    scheduleReconnectAttempt(peerId, deviceAddress);
+};
+
+export const setAutoReconnectEnabled = (enabled) => {
+    autoReconnectEnabled = Boolean(enabled);
+    if (!autoReconnectEnabled) {
+        reconnectTimers.forEach((timer) => clearTimeout(timer));
+        reconnectTimers.clear();
+        reconnectAttempts.clear();
+    }
+};
+
+export const isAutoReconnectEnabled = () => autoReconnectEnabled;
+export const isReconnectingTo = (peerId) => reconnectTimers.has(peerId);
+
+/* ============================================================
+   MESH RELAY (Feature 1)
+============================================================ */
+
+const rememberRelayId = (relayId) => {
+    seenRelayIds.set(relayId, Date.now());
+};
+
+const wasRelaySeen = (relayId) => seenRelayIds.has(relayId);
+
+setInterval(() => {
+    const now = Date.now();
+    seenRelayIds.forEach((ts, id) => {
+        if (now - ts > SEEN_RELAY_TTL_MS) seenRelayIds.delete(id);
+    });
+}, SEEN_RELAY_PRUNE_INTERVAL_MS);
+
+const floodRelay = (payload, targetPeerId, opts = {}) => {
+    const relayId = opts.relayId || makeId();
+    const ttl = opts.ttl ?? MAX_RELAY_HOPS;
+    if (ttl <= 0) return false;
+
+    rememberRelayId(relayId);
+
+    const relayPacket = {
+        type: "relay",
+        relayId,
+        targetPeerId,
+        ttl,
+        originPeerId: opts.originPeerId,
+        payload,
+    };
+
+    let sentToAny = false;
+    peerSockets.forEach((socket, peerId) => {
+        if (peerId === targetPeerId && isSocketUsable(socket)) {
+            writePacket(socket, relayPacket);
+            sentToAny = true;
+            return;
+        }
+        if (opts.excludeSocket && socket === opts.excludeSocket) return;
+        if (isSocketUsable(socket)) {
+            writePacket(socket, relayPacket);
+            sentToAny = true;
+        }
+    });
+
+    return sentToAny;
+};
+
+const deliverRelayedPayload = async (payload) => {
+    if (!payload || !payload.type) return;
+    switch (payload.type) {
+        case "chat":
+            return handleChat(payload, payload.fromPeerId, payload.fromName);
+        case "sos_alert":
+            return handleSOSAlert(null, payload);
+        case "group_sos_alert":
+            return handleGroupSOSAlert(payload);
+        case "safe_status":
+            return handleSafeStatus(null, payload);
+        case "group_safe_status":
+            return handleGroupSafeStatus(payload);
+        case "group_message":
+            return handleGroupMessage(payload);
+        case "location_update":
+            return handleLocationUpdate(payload);
+        default:
+            console.log("Relay: unsupported payload type", payload.type);
+    }
+};
+
+const handleRelay = async (socket, packet) => {
+    if (!packet?.relayId || !packet?.targetPeerId || !packet?.payload) return;
+    if (wasRelaySeen(packet.relayId)) return;
+    rememberRelayId(packet.relayId);
+
+    const me = await getLocalIdentity();
+
+    if (packet.targetPeerId === me.id) {
+        await deliverRelayedPayload(packet.payload);
+        return;
+    }
+
+    const ttl = (packet.ttl ?? MAX_RELAY_HOPS) - 1;
+    if (ttl <= 0) return;
+
+    floodRelay(packet.payload, packet.targetPeerId, {
+        relayId: packet.relayId,
+        ttl,
+        originPeerId: packet.originPeerId,
+        excludeSocket: socket,
+    });
+};
+
+/* ============================================================
+   DIRECT PACKET HANDLERS
+============================================================ */
 
 const handleHello = async (socket, packet) => {
     const meta = socketMeta.get(socket) || {};
@@ -138,11 +416,13 @@ const handleHello = async (socket, packet) => {
 
     peerSockets.set(packet.peerId, socket);
     refreshGlobalStatus();
+    clearReconnectState(packet.peerId);
+
+    flushOutboxFor(packet.peerId);
 
     const contactStore = useContactStore.getState();
     if (contactStore.isAlreadyContact(packet.peerId)) {
         await contactStore.updateContactStatus(packet.peerId, "online");
-        flushOutboxFor(packet.peerId);
         return;
     }
 
@@ -152,12 +432,10 @@ const handleHello = async (socket, packet) => {
         const delivered = writePacket(socket, { type: "friend_request", requestId, fromPeerId: me.id, fromName: me.name });
 
         if (!delivered) {
-            const queue = outbox.get(packet.peerId) || [];
-            queue.push({
-                id: requestId, isControlPacket: true,
+            addToOutbox(packet.peerId, {
+                id: requestId, isControlPacket: true, createdAt: Date.now(),
                 controlPacket: { type: "friend_request", requestId, fromPeerId: me.id, fromName: me.name },
             });
-            outbox.set(packet.peerId, queue);
         }
 
         await contactStore.addSentRequest({ toPeerId: packet.peerId, toName: meta.name, deviceAddress: meta.deviceAddress, requestId });
@@ -182,14 +460,20 @@ const handleFriendReject = async (packet) => await useContactStore.getState().re
 const handleUnfriend = async (socket, packet) => {
     const meta = socketMeta.get(socket) || {};
     await useContactStore.getState().removeAndRejectContact(packet.fromPeerId, meta.deviceAddress || "", packet.fromName || meta.name);
+    if (meta.peerId) { intentionalDisconnects.add(meta.peerId); clearReconnectState(meta.peerId); }
     detachSocket(socket);
 };
 
 const handleChat = async (packet, fromPeerId, fromName) => {
+    const senderId = packet.fromPeerId || fromPeerId;
+    const senderName = packet.fromName || fromName;
+    if (!senderId) return;
+    const me = await getLocalIdentity();
+    const plainText = decryptMessage(packet.text, senderId, me.id);
     await useChatStore.getState().addMessage(
-        fromPeerId,
-        { id: packet.messageId || makeId(), text: packet.text, sender: fromPeerId, senderName: fromName, time: getTime(), createdAt: packet.createdAt || Date.now(), status: "sent" },
-        { type: "direct", name: fromName }
+        senderId,
+        { id: packet.messageId || makeId(), text: plainText, sender: senderId, senderName, time: getTime(), createdAt: packet.createdAt || Date.now(), status: "sent" },
+        { type: "direct", name: senderName }
     );
 };
 
@@ -205,29 +489,31 @@ const handleGroupSettings = async (packet) => {
 
 const handleGroupMessage = async (packet) => {
     if (!packet?.groupId) return;
+    const me = await getLocalIdentity();
     const store = useChatStore.getState();
     store.ensureConversation(packet.groupId, { type: "group", name: packet.groupName || "Group", memberIds: Array.isArray(packet.memberIds) ? packet.memberIds : [] });
 
+    const plainText = decryptMessage(packet.text, packet.fromPeerId, me.id);
+
     await store.addMessage(
         packet.groupId,
-        { id: packet.messageId || makeId(), text: packet.text, sender: packet.fromPeerId, senderName: packet.fromName, time: getTime(), createdAt: packet.createdAt || Date.now(), status: "sent" },
+        { id: packet.messageId || makeId(), text: plainText, sender: packet.fromPeerId, senderName: packet.fromName, time: getTime(), createdAt: packet.createdAt || Date.now(), status: "sent" },
         { type: "group", name: packet.groupName || "Group", memberIds: Array.isArray(packet.memberIds) ? packet.memberIds : [] }
     );
 };
 
 /* ============================================================
-   SOS RECEIVE HANDLERS (UPDATED TO SHOW MAP LINK IN CHAT)
+   SOS RECEIVE HANDLERS
 ============================================================ */
 
 const handleSOSAlert = async (socket, packet) => {
     if (!packet?.fromPeerId) return;
-    const meta = socketMeta.get(socket) || {};
+    const meta = socket ? (socketMeta.get(socket) || {}) : {};
     const fromName = packet.fromName || meta.name || "Ora User";
     const sosText = String(packet.message || DEFAULT_SOS_MESSAGE).trim();
     const alertId = packet.alertId || makeId();
     const isStranger = !useContactStore.getState().isAlreadyContact(packet.fromPeerId);
 
-    // 🚀 MAGIC: Add Google Maps link in Chat Bubble if location is available
     let chatBubbleText = `🆘 SOS ALERT: ${sosText}`;
     if (packet.locationAvailable && packet.latitude && packet.longitude) {
         chatBubbleText += `\n📍 Location: https://www.google.com/maps?q=${packet.latitude},${packet.longitude}`;
@@ -259,7 +545,6 @@ const handleGroupSOSAlert = async (packet) => {
     const alertId = packet.alertId || makeId();
     const fromName = packet.fromName || "Ora User";
 
-    // 🚀 MAGIC: Add Google Maps link in Group Chat Bubble
     let chatBubbleText = `🆘 SOS ALERT from ${fromName}: ${sosText}`;
     if (packet.locationAvailable && packet.latitude && packet.longitude) {
         chatBubbleText += `\n📍 Location: https://www.google.com/maps?q=${packet.latitude},${packet.longitude}`;
@@ -280,6 +565,49 @@ const handleGroupSOSAlert = async (packet) => {
     });
 
     sosSubscribers.forEach((cb) => { try { cb({ fromPeerId: packet.fromPeerId, fromName, message: sosText, alertId, isStranger: false, isGroup: true, groupId: packet.groupId }); } catch { } });
+};
+
+/* ============================================================
+   SAFE STATUS RECEIVE HANDLERS (Feature 4)
+
+   SOS ke opposite/follow-up: jab koi "I'm Safe" bhejta hai, hum
+   bas unki chat me ek relief bubble daal dete hain (✅ icon).
+   Koi popup Alert nahi, koi alag SOSStore entry nahi — kyunki ye
+   sirf ek FYI hai, urgent nahi. Chat me hi record reh jaata hai.
+============================================================ */
+
+const handleSafeStatus = async (socket, packet) => {
+    if (!packet?.fromPeerId) return;
+    const meta = socket ? (socketMeta.get(socket) || {}) : {};
+    const fromName = packet.fromName || meta.name || "Ora User";
+    const safeText = String(packet.message || DEFAULT_SAFE_MESSAGE).trim();
+    const messageId = packet.alertId || makeId();
+
+    const chatBubbleText = `✅ ${fromName} is safe: ${safeText}`;
+
+    await useChatStore.getState().addMessage(
+        packet.fromPeerId,
+        { id: messageId, text: chatBubbleText, sender: packet.fromPeerId, senderName: fromName, time: getTime(), createdAt: packet.createdAt || Date.now(), status: "sent" },
+        { type: "direct", name: fromName }
+    );
+};
+
+const handleGroupSafeStatus = async (packet) => {
+    if (!packet?.groupId) return;
+    const store = useChatStore.getState();
+    store.ensureConversation(packet.groupId, { type: "group", name: packet.groupName || "Group", memberIds: Array.isArray(packet.memberIds) ? packet.memberIds : [] });
+
+    const safeText = String(packet.message || DEFAULT_SAFE_MESSAGE).trim();
+    const messageId = packet.alertId || makeId();
+    const fromName = packet.fromName || "Ora User";
+
+    const chatBubbleText = `✅ ${fromName} is safe: ${safeText}`;
+
+    await store.addMessage(
+        packet.groupId,
+        { id: messageId, text: chatBubbleText, sender: packet.fromPeerId, senderName: fromName, time: getTime(), createdAt: packet.createdAt || Date.now(), status: "sent" },
+        { type: "group", name: packet.groupName || "Group", memberIds: Array.isArray(packet.memberIds) ? packet.memberIds : [] }
+    );
 };
 
 const handleLocationUpdate = async (packet) => {
@@ -308,7 +636,11 @@ const routePacket = async (socket, packet) => {
         case "group_message": return handleGroupMessage(packet);
         case "sos_alert": return handleSOSAlert(socket, packet);
         case "group_sos_alert": return handleGroupSOSAlert(packet);
+        case "safe_status": return handleSafeStatus(socket, packet);
+        case "group_safe_status": return handleGroupSafeStatus(packet);
         case "location_update": return handleLocationUpdate(packet);
+        case "public_message": return handlePublicMessage(packet);
+        case "relay": return handleRelay(socket, packet);
         default: console.log("Unknown packet type:", packet.type);
     }
 };
@@ -448,27 +780,43 @@ export const unfriendUser = async (peerId, deviceAddress, contactName) => {
         const socket = peerSockets.get(peerId);
         if (isSocketUsable(socket)) writePacket(socket, { type: "unfriend", fromPeerId: me.id, fromName: me.name });
         await useContactStore.getState().removeAndRejectContact(peerId, deviceAddress, contactName);
+        intentionalDisconnects.add(peerId);
+        clearReconnectState(peerId);
         closeConnection(peerId);
+        outbox.delete(peerId);
+        schedulePersistOutbox();
         return true;
     } catch (error) { return false; }
 };
 
-export const sendDirectMessage = (peerId, text, contactName) => {
+/* ============================================================
+   SENDING (chat / group / sos) — Feature 1 relay + Feature 2 persistence
+============================================================ */
+
+export const sendDirectMessage = async (peerId, text, contactName) => {
     const cleanText = String(text || "").trim();
     if (!cleanText || !peerId) return false;
     const messageId = makeId();
     const createdAt = Date.now();
     const socket = peerSockets.get(peerId);
+    const me = await getLocalIdentity();
+    const encryptedText = encryptMessage(cleanText, me.id, peerId);
 
-    const delivered = isSocketUsable(socket) && writePacket(socket, { type: "chat", text: cleanText, messageId, createdAt });
+    const chatPacket = { type: "chat", text: encryptedText, messageId, createdAt, fromPeerId: me.id, fromName: me.name };
+
+    let delivered = isSocketUsable(socket) && writePacket(socket, chatPacket);
+    let status = "sent";
+
     if (!delivered) {
-        const queue = outbox.get(peerId) || [];
-        queue.push({ id: messageId, text: cleanText, createdAt });
-        outbox.set(peerId, queue);
+        const relayed = floodRelay(chatPacket, peerId, { originPeerId: me.id });
+        status = relayed ? "relayed" : "pending";
+
+        addToOutbox(peerId, { id: messageId, text: encryptedText, createdAt, kind: "chat" });
     }
+
     useChatStore.getState().addMessage(
         peerId,
-        { id: messageId, text: cleanText, sender: "me", time: getTime(), status: delivered ? "sent" : "pending" },
+        { id: messageId, text: cleanText, sender: "me", time: getTime(), status },
         { type: "direct", name: contactName }
     );
     return true;
@@ -487,6 +835,39 @@ const flushOutboxFor = (peerId) => {
             if (!delivered) remaining.push(item);
             return;
         }
+
+        if (item.kind === "group_message" && item.groupPacket) {
+            const delivered = writePacket(socket, item.groupPacket);
+            if (!delivered) remaining.push(item);
+            return;
+        }
+
+        if (item.kind === "sos" && item.sosPacket) {
+            const delivered = writePacket(socket, item.sosPacket);
+            if (!delivered) remaining.push(item);
+            return;
+        }
+
+        if (item.kind === "group_sos" && item.sosPacket) {
+            const delivered = writePacket(socket, item.sosPacket);
+            if (!delivered) remaining.push(item);
+            return;
+        }
+
+        // Feature 4: pending "I'm Safe" items
+        if (item.kind === "safe" && item.safePacket) {
+            const delivered = writePacket(socket, item.safePacket);
+            if (!delivered) remaining.push(item);
+            return;
+        }
+
+        if (item.kind === "group_safe" && item.safePacket) {
+            const delivered = writePacket(socket, item.safePacket);
+            if (!delivered) remaining.push(item);
+            return;
+        }
+
+        // default: plain direct chat message
         const delivered = writePacket(socket, { type: "chat", text: item.text, messageId: item.id, createdAt: item.createdAt });
         if (delivered) useChatStore.getState().updateMessageStatus(peerId, item.id, "sent");
         else remaining.push(item);
@@ -494,6 +875,7 @@ const flushOutboxFor = (peerId) => {
 
     if (remaining.length) outbox.set(peerId, remaining);
     else outbox.delete(peerId);
+    schedulePersistOutbox();
 };
 
 export const flushOutbox = async () => peerSockets.forEach((_socket, peerId) => flushOutboxFor(peerId));
@@ -561,9 +943,19 @@ export const sendGroupMessage = async (groupId, text) => {
     for (const peerId of memberIds) {
         if (peerId === me.id) continue;
         const socket = peerSockets.get(peerId);
+        const encryptedText = encryptMessage(cleanText, me.id, peerId);
+        const groupPacket = { type: "group_message", groupId, groupName: conversation.name, memberIds, text: encryptedText, messageId, createdAt, fromPeerId: me.id, fromName: me.name };
+
         if (isSocketUsable(socket)) {
-            writePacket(socket, { type: "group_message", groupId, groupName: conversation.name, memberIds, text: cleanText, messageId, createdAt, fromPeerId: me.id, fromName: me.name });
+            writePacket(socket, groupPacket);
+            continue;
         }
+
+        floodRelay(groupPacket, peerId, { originPeerId: me.id });
+
+        addToOutbox(peerId, {
+            id: `${messageId}_${peerId}`, createdAt, kind: "group_message", groupPacket,
+        });
     }
 
     await useChatStore.getState().addMessage(
@@ -593,7 +985,6 @@ export const sendSOSToAllContactsAndGroups = async (customMessage) => {
 
     console.log("📍 Location Ready:", lat, lng, isAvail);
 
-    // 🚀 MAGIC: Sender ke khud ke chat bubble me location link add karna
     let chatBubbleText = `🆘 SOS ALERT: ${cleanMessage}`;
     if (isAvail && lat && lng) {
         chatBubbleText += `\n📍 Location: https://www.google.com/maps?q=${lat},${lng}`;
@@ -618,14 +1009,24 @@ export const sendSOSToAllContactsAndGroups = async (customMessage) => {
             if (isSocketUsable(socket)) {
                 return writePacket(socket, basePacket);
             }
-            if (contact.deviceAddress) {
-                return await connectTcpClient({
+
+            let direct = false;
+            if (contact.deviceAddress && contact.status !== "out_of_range") {
+                direct = await connectTcpClient({
                     deviceAddress: contact.deviceAddress,
                     autoRequest: false,
                     sosPacketOverride: basePacket,
                 });
             }
-            return false;
+            if (direct) return true;
+
+            const relayed = floodRelay(basePacket, contact.peerId, { originPeerId: me.id });
+
+            addToOutbox(contact.peerId, {
+                id: `${alertId}_${contact.peerId}`, createdAt, kind: "sos", sosPacket: basePacket,
+            });
+
+            return relayed;
         })
     );
 
@@ -637,24 +1038,58 @@ export const sendSOSToAllContactsAndGroups = async (customMessage) => {
         memberIds.forEach((peerId) => {
             if (peerId === me.id) return;
             const socket = peerSockets.get(peerId);
+            const groupSosPacket = {
+                type: "group_sos_alert",
+                alertId,
+                groupId: group.id,
+                groupName: group.name,
+                memberIds,
+                fromPeerId: me.id,
+                fromName: me.name,
+                message: cleanMessage,
+                latitude: lat,
+                longitude: lng,
+                locationAvailable: isAvail,
+                createdAt,
+            };
+            if (isSocketUsable(socket)) {
+                writePacket(socket, groupSosPacket);
+                return;
+            }
+
+            floodRelay(groupSosPacket, peerId, { originPeerId: me.id });
+            addToOutbox(peerId, {
+                id: `${alertId}_grp_${group.id}_${peerId}`, createdAt, kind: "group_sos", sosPacket: groupSosPacket,
+            });
+        });
+    });
+
+    const publicRoomConversations = Object.values(conversations).filter((c) => c?.type === "public");
+
+    publicRoomConversations.forEach((room) => {
+        peerSockets.forEach((socket) => {
             if (isSocketUsable(socket)) {
                 writePacket(socket, {
-                    type: "group_sos_alert",
-                    alertId,
-                    groupId: group.id,
-                    groupName: group.name,
-                    memberIds,
+                    type: "public_message",
+                    roomId: room.id,
+                    roomName: room.name,
+                    text: chatBubbleText,
+                    messageId: `${alertId}_pub_${room.id}`,
+                    createdAt,
                     fromPeerId: me.id,
                     fromName: me.name,
-                    message: cleanMessage,
-                    latitude: lat,
-                    longitude: lng,
-                    locationAvailable: isAvail,
-                    createdAt,
                 });
             }
         });
     });
+
+    for (const room of publicRoomConversations) {
+        await useChatStore.getState().addMessage(
+            room.id,
+            { id: `${alertId}_self_pub_${room.id}`, text: chatBubbleText, sender: "me", senderName: me.name, time: getTime(), createdAt, status: "sent" },
+            { type: "public", name: room.name }
+        );
+    }
 
     for (const group of groupConversations) {
         await useChatStore.getState().addMessage(
@@ -709,6 +1144,106 @@ export const broadcastSOSNearby = async (message, strangerDeviceAddresses = []) 
     }
 };
 
+/* ============================================================
+   SAFE STATUS SENDING (Feature 4)
+
+   "I'm Safe" — SOS ka opposite/follow-up. Sabhi contacts aur
+   groups ko ek relief message bhejta hai. SOS ke pattern ko hi
+   reuse kiya hai (online→direct, offline→relay+outbox persist),
+   bas location attach nahi karte kyunki yahan location zaroori
+   nahi hai — sirf status batana hai.
+============================================================ */
+
+export const sendSafeStatusToAllContactsAndGroups = async (customMessage) => {
+    const me = await getLocalIdentity();
+    const cleanMessage = String(customMessage || DEFAULT_SAFE_MESSAGE).trim();
+    const alertId = makeId();
+    const createdAt = Date.now();
+
+    const chatBubbleText = cleanMessage;
+
+    const basePacket = {
+        type: "safe_status",
+        alertId,
+        fromPeerId: me.id,
+        fromName: me.name,
+        message: cleanMessage,
+        createdAt,
+    };
+
+    const contacts = useContactStore.getState().contacts || [];
+    const contactResults = await Promise.all(
+        contacts.map(async (contact) => {
+            const socket = peerSockets.get(contact.peerId);
+            if (isSocketUsable(socket)) {
+                return writePacket(socket, basePacket);
+            }
+
+            const relayed = floodRelay(basePacket, contact.peerId, { originPeerId: me.id });
+
+            // Persist as pending too — same guarantee as SOS: delivered
+            // the instant they come back online, even after app restart.
+            addToOutbox(contact.peerId, {
+                id: `${alertId}_${contact.peerId}`, createdAt, kind: "safe", safePacket: basePacket,
+            });
+
+            return relayed;
+        })
+    );
+
+    const conversations = useChatStore.getState().conversations || {};
+    const groupConversations = Object.values(conversations).filter((c) => c?.type === "group");
+
+    groupConversations.forEach((group) => {
+        const memberIds = Array.isArray(group.memberIds) ? group.memberIds : [];
+        memberIds.forEach((peerId) => {
+            if (peerId === me.id) return;
+            const socket = peerSockets.get(peerId);
+            const groupSafePacket = {
+                type: "group_safe_status",
+                alertId,
+                groupId: group.id,
+                groupName: group.name,
+                memberIds,
+                fromPeerId: me.id,
+                fromName: me.name,
+                message: cleanMessage,
+                createdAt,
+            };
+            if (isSocketUsable(socket)) {
+                writePacket(socket, groupSafePacket);
+                return;
+            }
+
+            floodRelay(groupSafePacket, peerId, { originPeerId: me.id });
+            addToOutbox(peerId, {
+                id: `${alertId}_grp_${group.id}_${peerId}`, createdAt, kind: "group_safe", safePacket: groupSafePacket,
+            });
+        });
+    });
+
+    // Apni khud ki direct-contacts chat me bhi ek self-record daal dete
+    // hain taaki dikh sake ki "safe" bheja tha (SOS jaisa hi pattern —
+    // SOS me bhi self ke liye group chats me record milta hai).
+    for (const contact of contacts) {
+        await useChatStore.getState().addMessage(
+            contact.peerId,
+            { id: `${alertId}_self_${contact.peerId}`, text: chatBubbleText, sender: "me", senderName: me.name, time: getTime(), createdAt, status: "sent" },
+            { type: "direct", name: contact.deviceName }
+        );
+    }
+
+    for (const group of groupConversations) {
+        await useChatStore.getState().addMessage(
+            group.id,
+            { id: `${alertId}_self_grp_${group.id}`, text: chatBubbleText, sender: "me", senderName: me.name, time: getTime(), createdAt, status: "sent" },
+            { type: "group", name: group.name, memberIds: group.memberIds }
+        );
+    }
+
+    return { alertId, deliveredToContacts: contactResults.filter(Boolean).length, totalContacts: contacts.length, totalGroups: groupConversations.length };
+};
+
 export const shareCurrentLocationWithContacts = async () => {
     try {
         const me = await getLocalIdentity();
@@ -744,6 +1279,9 @@ export const shareCurrentLocationWithContacts = async () => {
 };
 
 export const closeConnection = (peerId) => {
+    intentionalDisconnects.add(peerId);
+    clearReconnectState(peerId);
+
     const socket = peerSockets.get(peerId);
     if (!socket) return;
     markSocketDead(socket);
@@ -753,6 +1291,11 @@ export const closeConnection = (peerId) => {
 };
 
 export const shutdownSocketService = () => {
+    reconnectTimers.forEach((timer) => clearTimeout(timer));
+    reconnectTimers.clear();
+    reconnectAttempts.clear();
+    intentionalDisconnects.clear();
+
     peerSockets.forEach((socket) => { markSocketDead(socket); try { socket?.destroy?.(); } catch { } });
     peerSockets.clear();
     socketMeta.clear();
@@ -794,4 +1337,106 @@ export const connectViaLan = async (host, opts = {}) => {
         socket.on("error", () => finish(false));
         socket.on("close", () => finish(false));
     });
+};
+
+
+export const handleIncomingBlePacket = async (packet) => {
+    if (!packet || !packet.type) return;
+    switch (packet.type) {
+        case "chat":
+            return handleChat(packet, packet.fromPeerId, packet.fromName);
+        case "group_message":
+            return handleGroupMessage(packet);
+        case "sos_alert":
+            return handleSOSAlert(null, packet);
+        case "group_sos_alert":
+            return handleGroupSOSAlert(packet);
+        case "safe_status":
+            return handleSafeStatus(null, packet);
+        case "group_safe_status":
+            return handleGroupSafeStatus(packet);
+        default:
+            console.log("BLE: unsupported packet type", packet.type);
+    }
+};
+
+setBlePacketDeliveryHandler(handleIncomingBlePacket);
+
+export const sendDirectMessageSmart = async (peerId, text, contactName) => {
+    const cleanText = String(text || "").trim();
+    if (!cleanText || !peerId) return false;
+
+    const messageId = makeId();
+    const createdAt = Date.now();
+    const me = await getLocalIdentity();
+    const encryptedText = encryptMessage(cleanText, me.id, peerId);
+    const socket = peerSockets.get(peerId);
+
+    if (isSocketUsable(socket)) {
+        const chatPacket = { type: "chat", text: encryptedText, messageId, createdAt, fromPeerId: me.id, fromName: me.name };
+        writePacket(socket, chatPacket);
+        await useChatStore.getState().addMessage(
+            peerId,
+            { id: messageId, text: cleanText, sender: "me", time: getTime(), status: "sent" },
+            { type: "direct", name: contactName }
+        );
+        return true;
+    }
+
+    if (isBleReachable(peerId)) {
+        const chatPacket = { type: "chat", text: encryptedText, messageId, createdAt, fromPeerId: me.id, fromName: me.name };
+        const delivered = await sendPacketOverBLE(peerId, chatPacket);
+        if (delivered) {
+            await useChatStore.getState().addMessage(
+                peerId,
+                { id: messageId, text: cleanText, sender: "me", time: getTime(), status: "sent" },
+                { type: "direct", name: contactName }
+            );
+            return true;
+        }
+    }
+
+    return sendDirectMessage(peerId, text, contactName);
+};
+
+
+export const joinPublicRoom = async (roomId, roomName) => {
+    if (!roomId) return false;
+    const store = useChatStore.getState();
+    store.ensureConversation(roomId, { type: "public", name: roomName || "Public Room", memberIds: [] });
+    return true;
+};
+
+export const sendPublicRoomMessage = async (roomId, roomName, text) => {
+    const cleanText = String(text || "").trim();
+    if (!cleanText || !roomId) return false;
+
+    const me = await getLocalIdentity();
+    const messageId = makeId();
+    const createdAt = Date.now();
+    const packet = { type: "public_message", roomId, roomName, text: cleanText, messageId, createdAt, fromPeerId: me.id, fromName: me.name };
+
+    peerSockets.forEach((socket) => {
+        if (isSocketUsable(socket)) writePacket(socket, packet);
+    });
+
+    const store = useChatStore.getState();
+    store.ensureConversation(roomId, { type: "public", name: roomName, memberIds: [] });
+    await store.addMessage(
+        roomId,
+        { id: messageId, text: cleanText, sender: "me", senderName: me.name, time: getTime(), createdAt, status: "sent" },
+        { type: "public", name: roomName }
+    );
+    return true;
+};
+
+const handlePublicMessage = async (packet) => {
+    if (!packet?.fromPeerId || !packet?.roomId) return;
+    const store = useChatStore.getState();
+    store.ensureConversation(packet.roomId, { type: "public", name: packet.roomName || "Public Room", memberIds: [] });
+    await store.addMessage(
+        packet.roomId,
+        { id: packet.messageId || makeId(), text: packet.text, sender: packet.fromPeerId, senderName: packet.fromName, time: getTime(), createdAt: packet.createdAt || Date.now(), status: "sent" },
+        { type: "public", name: packet.roomName || "Public Room" }
+    );
 };

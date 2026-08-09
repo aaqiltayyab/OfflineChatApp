@@ -25,15 +25,19 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { subscribeOnPeersUpdates } from "react-native-wifi-p2p";
 import { getLocalIdentity } from "../services/identityService";
 import { startLanDiscovery } from "../services/lanDiscoveryService";
+import { getCurrentAreaRoom } from "../utils/areaRoom";
 
 import {
+  broadcastSafeNearby,
   broadcastSOSNearby,
   cancelFriendRequest,
   connectAndRequestFriend,
   flushOutbox,
   getCachedPeerName,
+  joinPublicRoom,
   primePeerNameCache,
   respondToFriendRequest,
+  sendSafeStatusToAllContactsAndGroups,
   sendSOSToAllContactsAndGroups,
   shareCurrentLocationWithContacts,
   startChatConnection,
@@ -58,8 +62,16 @@ import { useSOSStore } from "../store/useSOSStore";
 
 const { width } = Dimensions.get("window");
 const SOS_COOLDOWN_MS = 30000;
+const SAFE_COOLDOWN_MS = 30000;
 const TAB_COUNT = 3;
 const TAB_WIDTH = width / TAB_COUNT;
+const SOS_SENT_FLAG_KEY = "@Ora_sos_was_sent";
+
+// FAB layout constants — single source of truth so spacing never drifts
+const FAB_SOS_BOTTOM = 24;
+const FAB_SAFE_BOTTOM = 86;
+const FAB_QR_BOTTOM_WITH_SAFE = 148;
+const FAB_QR_BOTTOM_NO_SAFE = 86;
 
 const HomeScreen = ({ navigation }) => {
   const [activeTabIndex, setActiveTabIndex] = useState(0);
@@ -71,13 +83,25 @@ const HomeScreen = ({ navigation }) => {
   const [sosSending, setSosSending] = useState(false);
   const lastSosSentAtRef = useRef(0);
 
+  const [hasSentSOS, setHasSentSOS] = useState(false);
+  const [safeChooseVisible, setSafeChooseVisible] = useState(false);
+  const [safeSending, setSafeSending] = useState(false);
+  const lastSafeSentAtRef = useRef(0);
+
   const [qrVisible, setQrVisible] = useState(false);
   const [qrPayload, setQrPayload] = useState(null);
+
+  const [joiningRoom, setJoiningRoom] = useState(false);
 
   const scrollViewRef = useRef(null);
   const slideAnim = useRef(new Animated.Value(0)).current;
   const radarPulse = useRef(new Animated.Value(0)).current;
   const radarRotate = useRef(new Animated.Value(0)).current;
+
+  // Animation drivers for the new visual polish
+  const safeButtonAnim = useRef(new Animated.Value(0)).current; // 0 = hidden, 1 = visible
+  const sosBeaconAnim = useRef(new Animated.Value(0)).current; // continuous pulsing ring behind SOS
+  const logoPulseAnim = useRef(new Animated.Value(0)).current; // breathing pulse on the "O" in the logo
 
   const contacts = useContactStore((s) => s.contacts);
   const pendingRequests = useContactStore((s) => s.pendingRequests);
@@ -89,6 +113,7 @@ const HomeScreen = ({ navigation }) => {
 
   const conversations = useChatStore((s) => s.conversations);
   const loadMessages = useChatStore((s) => s.loadMessages);
+  const deleteConversation = useChatStore((s) => s.deleteConversation);
 
   const sosAlerts = useSOSStore((s) => s.alerts);
   const loadSOSAlerts = useSOSStore((s) => s.loadSOSAlerts);
@@ -100,6 +125,9 @@ const HomeScreen = ({ navigation }) => {
   );
   const groups = Object.values(conversations).filter(
     (c) => c?.type === "group",
+  );
+  const publicRooms = Object.values(conversations).filter(
+    (c) => c?.type === "public",
   );
 
   const sosList = Object.values(sosAlerts).sort(
@@ -129,6 +157,11 @@ const HomeScreen = ({ navigation }) => {
       if (typeof loadMessages === "function") await loadMessages();
       if (typeof loadContacts === "function") await loadContacts();
       if (typeof loadSOSAlerts === "function") await loadSOSAlerts();
+
+      try {
+        const flag = await AsyncStorage.getItem(SOS_SENT_FLAG_KEY);
+        if (mounted) setHasSentSOS(flag === "true");
+      } catch (error) {}
 
       const cached = await primePeerNameCache();
       if (mounted) setPeerNames((prev) => ({ ...cached, ...prev }));
@@ -287,6 +320,60 @@ const HomeScreen = ({ navigation }) => {
       }),
     ).start();
   };
+
+  // NEW: continuous pulsing beacon ring behind the SOS button — draws
+  // attention to it even when idle, loops forever, independent of press state.
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(sosBeaconAnim, {
+          toValue: 1,
+          duration: 1400,
+          easing: Easing.out(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(sosBeaconAnim, {
+          toValue: 0,
+          duration: 0,
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, []);
+
+  // NEW: gentle breathing pulse on the "O" of the logo
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(logoPulseAnim, {
+          toValue: 1,
+          duration: 1200,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(logoPulseAnim, {
+          toValue: 0,
+          duration: 1200,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, []);
+
+  // NEW: Safe button spring in/out whenever hasSentSOS flips
+  useEffect(() => {
+    Animated.spring(safeButtonAnim, {
+      toValue: hasSentSOS ? 1 : 0,
+      useNativeDriver: true,
+      friction: 6,
+      tension: 60,
+    }).start();
+  }, [hasSentSOS]);
 
   const handleStopScan = async () => {
     await stopDiscovery();
@@ -478,12 +565,29 @@ const HomeScreen = ({ navigation }) => {
     );
   };
 
+  const markSOSAsSent = async () => {
+    setHasSentSOS(true);
+    try {
+      await AsyncStorage.setItem(SOS_SENT_FLAG_KEY, "true");
+    } catch (error) {}
+  };
+
+  // NEW: called once an "I'm safe" status is actually sent — hides the
+  // Safe button again until the next SOS.
+  const clearSOSSentFlag = async () => {
+    setHasSentSOS(false);
+    try {
+      await AsyncStorage.setItem(SOS_SENT_FLAG_KEY, "false");
+    } catch (error) {}
+  };
+
   const handleSOSToContacts = async () => {
     setSosChooseVisible(false);
     setSosSending(true);
     try {
       const result = await sendSOSToAllContactsAndGroups(DEFAULT_SOS_TEXT);
       lastSosSentAtRef.current = Date.now();
+      await markSOSAsSent();
       ToastAndroid.show(
         `SOS sent to ${result.deliveredToContacts}/${result.totalContacts} friends and ${result.totalGroups} group(s)`,
         ToastAndroid.LONG,
@@ -509,6 +613,7 @@ const HomeScreen = ({ navigation }) => {
       ]);
 
       lastSosSentAtRef.current = Date.now();
+      await markSOSAsSent();
 
       const nearbyCount = strangerAddresses.length;
       const friendsCount = contactsResult?.deliveredToContacts || 0;
@@ -526,9 +631,147 @@ const HomeScreen = ({ navigation }) => {
     }
   };
 
+  const isSafeCoolingDown = () =>
+    Date.now() - lastSafeSentAtRef.current < SAFE_COOLDOWN_MS;
+
+  const handleSafePress = () => {
+    if (isSafeCoolingDown()) {
+      ToastAndroid.show(
+        "Safe status already sent recently. Please wait a bit.",
+        ToastAndroid.SHORT,
+      );
+      return;
+    }
+    setSafeChooseVisible(true);
+  };
+
+  const handleSafeToContacts = async () => {
+    setSafeChooseVisible(false);
+    Alert.alert(
+      "Send 'I'm Safe'?",
+      "Let all your contacts and groups know that you are safe?",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Send",
+          onPress: async () => {
+            setSafeSending(true);
+            try {
+              const result =
+                await sendSafeStatusToAllContactsAndGroups(DEFAULT_SAFE_TEXT);
+              lastSafeSentAtRef.current = Date.now();
+              await clearSOSSentFlag(); // NEW: Safe button hides again after a successful send
+              ToastAndroid.show(
+                `Safe status sent to ${result.deliveredToContacts}/${result.totalContacts} friends and ${result.totalGroups} group(s)`,
+                ToastAndroid.LONG,
+              );
+            } catch (error) {
+              ToastAndroid.show(
+                "Failed to send safe status",
+                ToastAndroid.SHORT,
+              );
+            } finally {
+              setSafeSending(false);
+            }
+          },
+        },
+      ],
+    );
+  };
+
+  const handleSafeNearby = async () => {
+    setSafeChooseVisible(false);
+    Alert.alert(
+      "Send 'I'm Safe' to everyone nearby?",
+      "This will also let nearby strangers (not just friends) know you are safe.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Send",
+          onPress: async () => {
+            setSafeSending(true);
+            try {
+              const strangerAddresses = visibleDevices
+                .map((d) => d.deviceAddress)
+                .filter(Boolean);
+
+              const [nearbyResult, contactsResult] = await Promise.all([
+                broadcastSafeNearby(DEFAULT_SAFE_TEXT, strangerAddresses),
+                sendSafeStatusToAllContactsAndGroups(DEFAULT_SAFE_TEXT),
+              ]);
+
+              lastSafeSentAtRef.current = Date.now();
+              await clearSOSSentFlag(); // NEW: Safe button hides again after a successful send
+
+              const nearbyCount = strangerAddresses.length;
+              const friendsCount = contactsResult?.deliveredToContacts || 0;
+              const totalFriends = contactsResult?.totalContacts || 0;
+              const groupsCount = contactsResult?.totalGroups || 0;
+
+              ToastAndroid.show(
+                `Safe status sent → Nearby: ${nearbyCount}, Friends: ${friendsCount}/${totalFriends}, Groups: ${groupsCount}`,
+                ToastAndroid.LONG,
+              );
+            } catch (error) {
+              ToastAndroid.show(
+                "Failed to send safe status",
+                ToastAndroid.SHORT,
+              );
+            } finally {
+              setSafeSending(false);
+            }
+          },
+        },
+      ],
+    );
+  };
+
   const openSOSDetail = (alertId) => {
     markSOSRead(alertId);
     navigation.navigate("SOSDetail", { alertId });
+  };
+
+  const handleJoinPublicRoom = async () => {
+    setJoiningRoom(true);
+    try {
+      const { roomId, roomName } = await getCurrentAreaRoom();
+      await joinPublicRoom(roomId, roomName);
+      navigation.navigate("Chat", { peerId: roomId, contactName: roomName });
+    } catch (error) {
+      ToastAndroid.show(
+        "Could not detect your area. Check location permission.",
+        ToastAndroid.LONG,
+      );
+    } finally {
+      setJoiningRoom(false);
+    }
+  };
+
+  // NEW: leave a public room from the Home screen list. Rejoining is just
+  // tapping "Join Public Room" again — it re-detects the same area and
+  // re-creates the same room id, so nothing is lost server/mesh-side.
+  const handleLeavePublicRoom = (item) => {
+    Alert.alert(
+      "Leave Public Room",
+      `Leave "${item.name}"? You can rejoin anytime with "Join Public Room".`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Leave",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              if (typeof deleteConversation === "function") {
+                await deleteConversation(item.id);
+              }
+              ToastAndroid.show("Left the room", ToastAndroid.SHORT);
+            } catch (error) {
+              ToastAndroid.show("Failed to leave room", ToastAndroid.SHORT);
+            }
+          },
+        },
+      ],
+    );
   };
 
   const renderRequestsContent = () => (
@@ -670,28 +913,60 @@ const HomeScreen = ({ navigation }) => {
 
   const TABS = ["Chats", "Discover", "SOS"];
 
+  // Interpolations for the logo's breathing pulse
+  const logoScale = logoPulseAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1, 1.18],
+  });
+
+  // Interpolations for the Safe FAB entrance/exit
+  const safeScale = safeButtonAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.4, 1],
+  });
+  const safeOpacity = safeButtonAnim;
+
+  // Interpolations for the SOS beacon ring
+  const beaconScale = sosBeaconAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1, 2.1],
+  });
+  const beaconOpacity = sosBeaconAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.5, 0],
+  });
+
   return (
     <SafeAreaView style={styles.container} edges={["top"]}>
       <View style={styles.header}>
+        <View style={styles.headerLeft}>
+          <Text style={styles.logoText}>
+            <Animated.Text
+              style={[styles.logoO, { transform: [{ scale: logoScale }] }]}
+            >
+              O
+            </Animated.Text>
+            ra
+          </Text>
+        </View>
+
+        {isAdmin && (
+          <View style={styles.adminCenterWrap} pointerEvents="box-none">
+            <TouchableOpacity
+              onPress={() => navigation.navigate("AdminDashboard")}
+              style={styles.adminBtn}
+            >
+              <Feather name="shield" size={20} color="#F59E0B" />
+            </TouchableOpacity>
+          </View>
+        )}
+
         <TouchableOpacity
           onPress={() => navigation.navigate("Profile")}
           style={styles.profileBtn}
         >
           <Feather name="user" size={20} color="#3B82F6" />
         </TouchableOpacity>
-
-        <Text style={styles.logoText}>Ora</Text>
-
-        {isAdmin ? (
-          <TouchableOpacity
-            onPress={() => navigation.navigate("AdminDashboard")}
-            style={styles.adminBtn}
-          >
-            <Feather name="shield" size={20} color="#F59E0B" />
-          </TouchableOpacity>
-        ) : (
-          <View style={{ width: 40 }} />
-        )}
       </View>
 
       <View style={styles.tabBar}>
@@ -877,73 +1152,178 @@ const HomeScreen = ({ navigation }) => {
           )}
 
           {chatTab === "groups" && (
-            <View style={{ padding: 16, flex: 1 }}>
-              <TouchableOpacity
-                style={styles.createGroupBtn}
-                onPress={() => navigation.navigate("GroupCreate")}
-              >
-                <Feather
-                  name="users"
-                  size={18}
-                  color="#fff"
-                  style={{ marginRight: 8 }}
-                />
-                <Text
-                  style={{ color: "#fff", fontWeight: "bold", fontSize: 16 }}
-                >
-                  + Create Group
-                </Text>
-              </TouchableOpacity>
-              <FlatList
-                data={groups}
-                keyExtractor={(item) => item.id}
-                renderItem={({ item }) => {
-                  const groupUnread = Number(
-                    conversations[item.id]?.unreadCount || 0,
-                  );
-                  return (
-                    <Pressable
-                      style={styles.card}
-                      onPress={() =>
-                        navigation.navigate("GroupChat", {
-                          groupId: item.id,
-                          groupName: item.name,
-                        })
-                      }
+            <FlatList
+              data={groups}
+              keyExtractor={(item) => item.id}
+              contentContainerStyle={{ padding: 16 }}
+              ListHeaderComponent={
+                <View>
+                  <Text style={styles.sectionHeader}>Public Rooms</Text>
+
+                  <TouchableOpacity
+                    style={styles.actionCard}
+                    onPress={handleJoinPublicRoom}
+                    disabled={joiningRoom}
+                    activeOpacity={0.7}
+                  >
+                    <View
+                      style={[styles.iconBg, { backgroundColor: "#FEF3C7" }]}
                     >
-                      <View
-                        style={[styles.iconBg, { backgroundColor: "#D1FAE5" }]}
+                      {joiningRoom ? (
+                        <ActivityIndicator size="small" color="#F59E0B" />
+                      ) : (
+                        <Feather name="radio" size={20} color="#F59E0B" />
+                      )}
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 12 }}>
+                      <Text style={styles.cardTitle}>Join Public Room</Text>
+                      <Text style={styles.actionSubtitle}>
+                        {joiningRoom
+                          ? "Finding your area..."
+                          : "Connect with everyone nearby in your area"}
+                      </Text>
+                    </View>
+                    <Feather name="chevron-right" size={19} color="#94A3B8" />
+                  </TouchableOpacity>
+
+                  {publicRooms.map((item) => {
+                    const roomUnread = Number(item.unreadCount || 0);
+                    return (
+                      <Pressable
+                        key={item.id}
+                        style={styles.card}
+                        onPress={() =>
+                          navigation.navigate("Chat", {
+                            peerId: item.id,
+                            contactName: item.name,
+                          })
+                        }
+                        onLongPress={() => handleLeavePublicRoom(item)}
                       >
-                        <Feather name="users" size={20} color="#10B981" />
-                        {groupUnread > 0 && <View style={styles.greenDot} />}
-                      </View>
-                      <View style={{ flex: 1 }}>
-                        <View style={styles.nameRow}>
-                          <Text style={styles.cardTitle}>{item.name}</Text>
-                          {groupUnread > 0 && (
-                            <View style={styles.unreadBadge}>
-                              <Text style={styles.unreadBadgeText}>
-                                {groupUnread}
-                              </Text>
-                            </View>
-                          )}
-                        </View>
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            color: "#64748B",
-                            marginTop: 2,
-                          }}
+                        <View
+                          style={[
+                            styles.iconBg,
+                            { backgroundColor: "#FEF3C7" },
+                          ]}
                         >
-                          Secure mesh group
-                        </Text>
+                          <Feather name="radio" size={20} color="#F59E0B" />
+                          {roomUnread > 0 && <View style={styles.orangeDot} />}
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <View style={styles.nameRow}>
+                            <Text style={styles.cardTitle} numberOfLines={1}>
+                              {item.name}
+                            </Text>
+                            {roomUnread > 0 && (
+                              <View
+                                style={[
+                                  styles.unreadBadge,
+                                  { backgroundColor: "#F59E0B" },
+                                ]}
+                              >
+                                <Text style={styles.unreadBadgeText}>
+                                  {roomUnread}
+                                </Text>
+                              </View>
+                            )}
+                          </View>
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              color: "#64748B",
+                              marginTop: 2,
+                            }}
+                          >
+                            Public area room · hold to leave
+                          </Text>
+                        </View>
+                        <Feather
+                          name="chevron-right"
+                          size={20}
+                          color="#94A3B8"
+                        />
+                      </Pressable>
+                    );
+                  })}
+
+                  <Text style={[styles.sectionHeader, { marginTop: 6 }]}>
+                    Groups
+                  </Text>
+
+                  <TouchableOpacity
+                    style={styles.actionCard}
+                    onPress={() => navigation.navigate("GroupCreate")}
+                    activeOpacity={0.7}
+                  >
+                    <View
+                      style={[styles.iconBg, { backgroundColor: "#D1FAE5" }]}
+                    >
+                      <Feather name="plus-circle" size={20} color="#10B981" />
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 12 }}>
+                      <Text style={styles.cardTitle}>Create Group</Text>
+                      <Text style={styles.actionSubtitle}>
+                        Start a private mesh group with your friends
+                      </Text>
+                    </View>
+                    <Feather name="chevron-right" size={19} color="#94A3B8" />
+                  </TouchableOpacity>
+                </View>
+              }
+              ListEmptyComponent={
+                groups.length === 0 ? (
+                  <View style={styles.emptyBox}>
+                    <Feather name="users" size={30} color="#94A3B8" />
+                    <Text style={styles.emptyText}>No groups yet</Text>
+                  </View>
+                ) : null
+              }
+              renderItem={({ item }) => {
+                const groupUnread = Number(
+                  conversations[item.id]?.unreadCount || 0,
+                );
+                return (
+                  <Pressable
+                    style={styles.card}
+                    onPress={() =>
+                      navigation.navigate("GroupChat", {
+                        groupId: item.id,
+                        groupName: item.name,
+                      })
+                    }
+                  >
+                    <View
+                      style={[styles.iconBg, { backgroundColor: "#D1FAE5" }]}
+                    >
+                      <Feather name="users" size={20} color="#10B981" />
+                      {groupUnread > 0 && <View style={styles.greenDot} />}
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <View style={styles.nameRow}>
+                        <Text style={styles.cardTitle}>{item.name}</Text>
+                        {groupUnread > 0 && (
+                          <View style={styles.unreadBadge}>
+                            <Text style={styles.unreadBadgeText}>
+                              {groupUnread}
+                            </Text>
+                          </View>
+                        )}
                       </View>
-                      <Feather name="chevron-right" size={20} color="#94A3B8" />
-                    </Pressable>
-                  );
-                }}
-              />
-            </View>
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          color: "#64748B",
+                          marginTop: 2,
+                        }}
+                      >
+                        Secure mesh group
+                      </Text>
+                    </View>
+                    <Feather name="chevron-right" size={20} color="#94A3B8" />
+                  </Pressable>
+                );
+              }}
+            />
           )}
 
           {chatTab === "requests" && renderRequestsContent()}
@@ -951,6 +1331,13 @@ const HomeScreen = ({ navigation }) => {
 
         <View style={{ width }}>
           <View style={styles.scanSection}>
+            <View style={styles.nearbyCountPill}>
+              <Feather name="users" size={14} color="#3B82F6" />
+              <Text style={styles.nearbyCountText}>
+                {visibleDevices.length}{" "}
+                {visibleDevices.length === 1 ? "device" : "devices"} nearby
+              </Text>
+            </View>
             {isScanning ? (
               <View style={styles.radarContainer}>
                 <Animated.View
@@ -1140,26 +1527,74 @@ const HomeScreen = ({ navigation }) => {
         </View>
       </ScrollView>
 
+      {/* QR button — bottom shifts up/down depending on whether Safe is visible, so there's never a gap */}
       <TouchableOpacity
-        style={styles.qrFab}
+        style={[
+          styles.qrFab,
+          {
+            bottom: hasSentSOS
+              ? FAB_QR_BOTTOM_WITH_SAFE
+              : FAB_QR_BOTTOM_NO_SAFE,
+          },
+        ]}
         onPress={() => setQrVisible(true)}
         activeOpacity={0.85}
       >
         <MaterialCommunityIcons name="qrcode" size={24} color="#fff" />
       </TouchableOpacity>
 
-      <TouchableOpacity
-        style={styles.sosButton}
-        onPress={handleSOSPress}
-        disabled={sosSending}
-        activeOpacity={0.8}
+      {/* Safe button — always mounted, animated in/out with spring scale + fade.
+          pointerEvents disabled while hidden so it can't be tapped invisibly. */}
+      <Animated.View
+        pointerEvents={hasSentSOS ? "auto" : "none"}
+        style={[
+          styles.safeButton,
+          {
+            bottom: FAB_SAFE_BOTTOM,
+            opacity: safeOpacity,
+            transform: [{ scale: safeScale }],
+          },
+        ]}
       >
-        {sosSending ? (
-          <Feather name="loader" size={22} color="#fff" />
-        ) : (
-          <Feather name="alert-triangle" size={22} color="#fff" />
-        )}
-      </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.fabInner}
+          onPress={handleSafePress}
+          disabled={safeSending}
+          activeOpacity={0.85}
+        >
+          {safeSending ? (
+            <Feather name="loader" size={22} color="#fff" />
+          ) : (
+            <Feather name="check-circle" size={24} color="#fff" />
+          )}
+        </TouchableOpacity>
+      </Animated.View>
+
+      {/* SOS button with a continuous pulsing beacon ring behind it */}
+      <View style={[styles.sosWrap, { bottom: FAB_SOS_BOTTOM }]}>
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            ,
+            {
+              opacity: beaconOpacity,
+              transform: [{ scale: beaconScale }],
+            },
+          ]}
+        />
+        <TouchableOpacity
+          style={styles.sosButton}
+          onPress={handleSOSPress}
+          disabled={sosSending}
+          activeOpacity={0.85}
+        >
+          {sosSending ? (
+            <Feather name="loader" size={22} color="#fff" />
+          ) : (
+            <Feather name="alert-triangle" size={24} color="#fff" />
+          )}
+        </TouchableOpacity>
+      </View>
 
       <Modal
         visible={sosChooseVisible}
@@ -1172,6 +1607,11 @@ const HomeScreen = ({ navigation }) => {
           onPress={() => setSosChooseVisible(false)}
         >
           <Pressable style={styles.sosChooseBox} onPress={() => {}}>
+            <View
+              style={[styles.modalIconWrap, { backgroundColor: "#FEE2E2" }]}
+            >
+              <Feather name="alert-triangle" size={26} color="#EF4444" />
+            </View>
             <Text style={styles.sosChooseTitle}>Send SOS to?</Text>
             <Text style={styles.sosChooseSub}>
               Who would you like to send the SOS alert to?
@@ -1180,26 +1620,135 @@ const HomeScreen = ({ navigation }) => {
             <TouchableOpacity
               style={styles.sosChooseOption}
               onPress={handleSOSToContacts}
+              activeOpacity={0.7}
             >
-              <Feather name="users" size={18} color="#3B82F6" />
-              <Text style={styles.sosChooseOptionText}>
-                My Contacts & Groups
-              </Text>
+              <View
+                style={[
+                  styles.optionIconBubble,
+                  { backgroundColor: "#DBEAFE" },
+                ]}
+              >
+                <Feather name="users" size={18} color="#3B82F6" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.sosChooseOptionText}>
+                  My Contacts & Groups
+                </Text>
+                <Text style={styles.sosChooseOptionSub}>
+                  Send to all your friends and groups
+                </Text>
+              </View>
+              <Feather name="chevron-right" size={18} color="#94A3B8" />
             </TouchableOpacity>
 
             <TouchableOpacity
               style={styles.sosChooseOption}
               onPress={handleSOSNearby}
+              activeOpacity={0.7}
             >
-              <Feather name="radio" size={18} color="#3B82F6" />
-              <Text style={styles.sosChooseOptionText}>
-                Nearby (Strangers Too)
-              </Text>
+              <View
+                style={[
+                  styles.optionIconBubble,
+                  { backgroundColor: "#FEE2E2" },
+                ]}
+              >
+                <Feather name="radio" size={18} color="#EF4444" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.sosChooseOptionText}>
+                  Nearby (Strangers Too)
+                </Text>
+                <Text style={styles.sosChooseOptionSub}>
+                  Broadcast to everyone in range
+                </Text>
+              </View>
+              <Feather name="chevron-right" size={18} color="#94A3B8" />
             </TouchableOpacity>
 
             <TouchableOpacity
               style={styles.sosCancelBtn}
               onPress={() => setSosChooseVisible(false)}
+            >
+              <Text style={styles.sosCancelText}>Cancel</Text>
+            </TouchableOpacity>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <Modal
+        visible={safeChooseVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSafeChooseVisible(false)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setSafeChooseVisible(false)}
+        >
+          <Pressable style={styles.sosChooseBox} onPress={() => {}}>
+            <View
+              style={[styles.modalIconWrap, { backgroundColor: "#DCFCE7" }]}
+            >
+              <Feather name="check-circle" size={26} color="#22C55E" />
+            </View>
+            <Text style={styles.sosChooseTitle}>
+              Let others know you're safe
+            </Text>
+            <Text style={styles.sosChooseSub}>
+              Who should receive your "I'm safe" status?
+            </Text>
+
+            <TouchableOpacity
+              style={styles.safeChooseOption}
+              onPress={handleSafeToContacts}
+              activeOpacity={0.7}
+            >
+              <View
+                style={[
+                  styles.optionIconBubble,
+                  { backgroundColor: "#DCFCE7" },
+                ]}
+              >
+                <Feather name="users" size={18} color="#22C55E" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.sosChooseOptionText}>
+                  My Contacts & Groups
+                </Text>
+                <Text style={styles.sosChooseOptionSub}>
+                  Notify all your friends and groups
+                </Text>
+              </View>
+              <Feather name="chevron-right" size={18} color="#94A3B8" />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.safeChooseOption}
+              onPress={handleSafeNearby}
+              activeOpacity={0.7}
+            >
+              <View
+                style={[
+                  styles.optionIconBubble,
+                  { backgroundColor: "#D1FAE5" },
+                ]}
+              >
+                <Feather name="radio" size={18} color="#10B981" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.sosChooseOptionText}>
+                  Nearby (Everyone)
+                </Text>
+                <Text style={styles.sosChooseOptionSub}>
+                  Let everyone in range know
+                </Text>
+              </View>
+              <Feather name="chevron-right" size={18} color="#94A3B8" />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.sosCancelBtn}
+              onPress={() => setSafeChooseVisible(false)}
             >
               <Text style={styles.sosCancelText}>Cancel</Text>
             </TouchableOpacity>
@@ -1269,6 +1818,7 @@ const HomeScreen = ({ navigation }) => {
 };
 
 const DEFAULT_SOS_TEXT = "Emergency! I need help. Please respond.";
+const DEFAULT_SAFE_TEXT = "I'm safe now. No need to worry!";
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#F8FAFC" },
@@ -1281,13 +1831,30 @@ const styles = StyleSheet.create({
     backgroundColor: "#FFFFFF",
     borderBottomWidth: 1,
     borderColor: "#E2E8F0",
+    position: "relative",
+  },
+  headerLeft: {
+    flexDirection: "row",
+    alignItems: "center",
   },
   logoText: { fontSize: 22, fontWeight: "900", color: "#0F172A" },
+  logoO: {
+    color: "#84CC16",
+  },
   profileBtn: {
     width: 40,
     height: 40,
     borderRadius: 20,
     backgroundColor: "#F1F5F9",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  adminCenterWrap: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -1336,6 +1903,22 @@ const styles = StyleSheet.create({
     borderColor: "#E2E8F0",
     alignItems: "center",
   },
+  nearbyCountPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "center",
+    backgroundColor: "#EFF6FF",
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 20,
+    marginBottom: 12,
+  },
+  nearbyCountText: {
+    marginLeft: 6,
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#3B82F6",
+  },
   scanBtn: {
     backgroundColor: "#3B82F6",
     flexDirection: "row",
@@ -1346,16 +1929,39 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     elevation: 3,
   },
-  createGroupBtn: {
-    backgroundColor: "#10B981",
+  sectionHeader: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: "#94A3B8",
+    letterSpacing: 0.5,
+    marginBottom: 10,
+    textTransform: "uppercase",
+  },
+  actionCard: {
     flexDirection: "row",
-    height: 50,
-    borderRadius: 25,
     alignItems: "center",
-    justifyContent: "center",
-    marginBottom: 16,
-    elevation: 2,
-    width: "100%",
+    backgroundColor: "#FFFFFF",
+    padding: 14,
+    borderRadius: 16,
+    marginBottom: 14,
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+  },
+  actionSubtitle: {
+    fontSize: 11,
+    color: "#64748B",
+    marginTop: 2,
+  },
+  orangeDot: {
+    position: "absolute",
+    top: 1,
+    right: 1,
+    width: 11,
+    height: 11,
+    borderRadius: 6,
+    backgroundColor: "#F59E0B",
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
   },
   radarContainer: {
     alignItems: "center",
@@ -1539,50 +2145,99 @@ const styles = StyleSheet.create({
   qrFab: {
     position: "absolute",
     right: 20,
-    bottom: 110,
     width: 50,
     height: 50,
     borderRadius: 25,
     backgroundColor: "#3B82F6",
     alignItems: "center",
     justifyContent: "center",
-    elevation: 6,
+    elevation: 8,
     shadowColor: "#3B82F6",
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.4,
-    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.35,
+    shadowRadius: 8,
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
   },
 
-  sosButton: {
+  // Safe button — Animated.View is now the positioned/sized element,
+  // the TouchableOpacity inside just fills it (see fabInner below)
+  safeButton: {
     position: "absolute",
     right: 20,
-    bottom: 50,
     width: 50,
     height: 50,
     borderRadius: 25,
+    backgroundColor: "#22C55E",
+    elevation: 8,
+    shadowColor: "#22C55E",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.45,
+    shadowRadius: 8,
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
+  },
+  fabInner: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  // Wraps the SOS button + its pulsing beacon ring together
+  sosWrap: {
+    position: "absolute",
+    right: 20,
+    width: 60,
+    height: 60,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  sosBeaconRing: {
+    position: "absolute",
+    width: 60,
+    height: 60,
+    borderRadius: 30,
+    backgroundColor: "#EF4444",
+  },
+  sosButton: {
+    right: -6,
+    width: 50,
+    height: 50,
+    borderRadius: 30,
     backgroundColor: "#EF4444",
     alignItems: "center",
     justifyContent: "center",
-    elevation: 6,
+    elevation: 10,
     shadowColor: "#EF4444",
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.4,
-    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 5 },
+    shadowOpacity: 0.5,
+    shadowRadius: 10,
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
   },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: "rgba(15, 23, 42, 0.5)",
+    backgroundColor: "rgba(15, 23, 42, 0.55)",
     justifyContent: "flex-end",
   },
   sosChooseBox: {
     backgroundColor: "#FFFFFF",
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
     padding: 24,
-    paddingBottom: 34,
+    paddingBottom: 36,
+    alignItems: "center",
+  },
+  modalIconWrap: {
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 12,
   },
   sosChooseTitle: {
-    fontSize: 18,
+    fontSize: 19,
     fontWeight: "900",
     color: "#0F172A",
     textAlign: "center",
@@ -1592,28 +2247,55 @@ const styles = StyleSheet.create({
     color: "#64748B",
     textAlign: "center",
     marginTop: 4,
-    marginBottom: 18,
+    marginBottom: 20,
   },
   sosChooseOption: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "#EFF6FF",
-    borderRadius: 14,
+    backgroundColor: "#F8FAFC",
+    borderRadius: 16,
     padding: 14,
     marginBottom: 10,
+    width: "100%",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+  },
+  safeChooseOption: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#F8FAFC",
+    borderRadius: 16,
+    padding: 14,
+    marginBottom: 10,
+    width: "100%",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+  },
+  optionIconBubble: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 12,
   },
   sosChooseOptionText: {
-    marginLeft: 10,
     fontSize: 15,
     fontWeight: "700",
     color: "#0F172A",
   },
-  sosCancelBtn: {
-    marginTop: 6,
-    alignItems: "center",
-    paddingVertical: 10,
+  sosChooseOptionSub: {
+    fontSize: 11,
+    color: "#94A3B8",
+    marginTop: 2,
   },
-  sosCancelText: { color: "#94A3B8", fontWeight: "700", fontSize: 13 },
+  sosCancelBtn: {
+    marginTop: 8,
+    alignItems: "center",
+    paddingVertical: 12,
+    width: "100%",
+  },
+  sosCancelText: { color: "#94A3B8", fontWeight: "700", fontSize: 14 },
 
   qrBox: {
     backgroundColor: "#FFFFFF",

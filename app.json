@@ -11,7 +11,9 @@
       "supportsTablet": true,
       "infoPlist": {
         "NSLocationWhenInUseUsageDescription": "Ora needs your location to include it in SOS alerts.",
-        "NSPhotoLibraryAddUsageDescription": "Ora needs access to save your QR code to your photo library."
+        "NSPhotoLibraryAddUsageDescription": "Ora needs access to save your QR code to your photo library.",
+        "NSBluetoothAlwaysUsageDescription": "Ora needs Bluetooth to discover and connect to nearby devices.",
+        "NSBluetoothPeripheralUsageDescription": "Ora needs Bluetooth to discover and connect to nearby devices."
       }
     },
     "android": {
@@ -20,6 +22,7 @@
         "backgroundColor": "#080F1D"
       },
       "package": "com.Ora.Ora",
+      "softwareKeyboardLayoutMode": "resize",
       "permissions": [
         "INTERNET",
         "ACCESS_NETWORK_STATE",
@@ -34,7 +37,13 @@
         "CAMERA",
         "READ_MEDIA_IMAGES",
         "READ_EXTERNAL_STORAGE",
-        "WRITE_EXTERNAL_STORAGE"
+        "WRITE_EXTERNAL_STORAGE",
+        "BLUETOOTH",
+        "BLUETOOTH_ADMIN",
+        "BLUETOOTH_SCAN",
+        "BLUETOOTH_CONNECT",
+        "BLUETOOTH_ADVERTISE",
+        "VIBRATE"
       ]
     },
     "web": {
@@ -62,9 +71,7 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "Ora needs camera access to scan QR codes.",
-          "microphonePermission": false,
-          "recordAudioAndroid": false
+          "cameraPermission": "Ora needs camera access to scan QR codes."
         }
       ],
       [
@@ -87,6 +94,14 @@
           "image": "./assets/splash.png",
           "resizeMode": "contain",
           "backgroundColor": "#080F1D"
+        }
+      ],
+      [
+        "react-native-ble-plx",
+        {
+          "isBackgroundEnabled": true,
+          "modes": ["peripheral", "central"],
+          "bluetoothAlwaysPermission": "Allow Ora to connect to bluetooth devices"
         }
       ]
     ],

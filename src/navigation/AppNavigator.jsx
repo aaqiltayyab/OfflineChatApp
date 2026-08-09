@@ -18,6 +18,11 @@ import QRShareScreen from "../screens/QRShareScreen";
 import SignupScreen from "../screens/SignupScreen";
 import SOSDetailScreen from "../screens/SOSDetailScreen";
 
+import {
+  primeOutboxFromStorage,
+  primePeerNameCache,
+} from "../services/socketService";
+
 const Stack = createNativeStackNavigator();
 
 const AppNavigator = () => {
@@ -37,6 +42,14 @@ const AppNavigator = () => {
       setInitialRoute("Landing");
     };
     checkAuth();
+  }, []);
+
+  // Feature 1 & 2: load cached peer names and any pending
+  // (undelivered) messages/SOS from a previous session, so they can
+  // be auto-flushed the moment a relevant peer comes online.
+  useEffect(() => {
+    primePeerNameCache();
+    primeOutboxFromStorage();
   }, []);
 
   if (!initialRoute) {

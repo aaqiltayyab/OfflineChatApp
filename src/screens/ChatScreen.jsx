@@ -1,3 +1,4 @@
+// ChatScreen.js
 import { Feather } from "@expo/vector-icons";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -9,6 +10,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  ToastAndroid,
   TouchableOpacity,
   View,
 } from "react-native";
@@ -20,11 +22,13 @@ import {
 import {
   connectAndRequestFriend,
   flushOutbox,
-  sendDirectMessage,
+  sendDirectMessageSmart,
+  sendPublicRoomMessage,
   startChatConnection,
   unfriendUser,
 } from "../services/socketService";
 
+import { getCurrentLocationForSOS } from "../services/locationService";
 import { getNearbyDevices } from "../services/wifiService";
 import { useChatStore } from "../store/useChatStore";
 import { useContactStore } from "../store/useContactStore";
@@ -34,6 +38,7 @@ const STATUS_META = {
   online: { color: "#22C55E", label: "Online" },
   offline: { color: "#F59E0B", label: "Nearby" },
   out_of_range: { color: "#64748B", label: "Out of range" },
+  public: { color: "#F59E0B", label: "Public Room" },
 };
 
 const renderTextWithLinks = (text, isMe) => {
@@ -62,6 +67,7 @@ const renderTextWithLinks = (text, isMe) => {
 const ChatScreen = ({ route, navigation }) => {
   const { peerId, contactName } = route.params || {};
   const [inputText, setInputText] = useState("");
+  const [sharingLocation, setSharingLocation] = useState(false);
   const flatListRef = useRef(null);
   const insets = useSafeAreaInsets();
 
@@ -70,18 +76,22 @@ const ChatScreen = ({ route, navigation }) => {
   const markConversationRead = useChatStore((s) => s.markConversationRead);
   const setActiveConversation = useChatStore((s) => s.setActiveConversation);
 
-  const messages = useChatStore(
-    (s) => s.conversations[peerId]?.messages || EMPTY_MESSAGES,
-  );
+  const conversation = useChatStore((s) => s.conversations[peerId]);
+  const messages = conversation?.messages || EMPTY_MESSAGES;
+  const isPublicRoom = conversation?.type === "public";
+  const roomDisplayName = conversation?.name || contactName || "Public Room";
+
   const contact = useContactStore((s) =>
     s.contacts.find((c) => c.peerId === peerId),
   );
   const syncPresenceFromScan = useContactStore((s) => s.syncPresenceFromScan);
 
-  const isUnfriended = !contact;
-  const statusMeta = isUnfriended
-    ? STATUS_META.out_of_range
-    : STATUS_META[contact?.status] || STATUS_META.out_of_range;
+  const isUnfriended = !isPublicRoom && !contact;
+  const statusMeta = isPublicRoom
+    ? STATUS_META.public
+    : isUnfriended
+      ? STATUS_META.out_of_range
+      : STATUS_META[contact?.status] || STATUS_META.out_of_range;
 
   useEffect(() => {
     let mounted = true;
@@ -120,12 +130,46 @@ const ChatScreen = ({ route, navigation }) => {
     const text = inputText.trim();
     if (!text || !peerId || isUnfriended) return;
     setInputText("");
-    sendDirectMessage(peerId, text, contact?.deviceName || contactName);
+    if (isPublicRoom) {
+      await sendPublicRoomMessage(peerId, roomDisplayName, text);
+    } else {
+      sendDirectMessageSmart(peerId, text, contact?.deviceName || contactName);
+    }
     setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
   };
 
+  const handleShareLocation = async () => {
+    if (sharingLocation) return;
+    setSharingLocation(true);
+    try {
+      const locationData = await getCurrentLocationForSOS();
+      if (!locationData?.locationAvailable) {
+        ToastAndroid.show("Location not available", ToastAndroid.SHORT);
+        return;
+      }
+      const text = `📍 My Location: https://www.google.com/maps?q=${locationData.latitude},${locationData.longitude}`;
+      if (isPublicRoom) {
+        await sendPublicRoomMessage(peerId, roomDisplayName, text);
+      } else {
+        sendDirectMessageSmart(
+          peerId,
+          text,
+          contact?.deviceName || contactName,
+        );
+      }
+      setTimeout(
+        () => flatListRef.current?.scrollToEnd({ animated: true }),
+        100,
+      );
+    } catch (error) {
+      ToastAndroid.show("Failed to share location", ToastAndroid.SHORT);
+    } finally {
+      setSharingLocation(false);
+    }
+  };
+
   const handleOptions = () => {
-    if (isUnfriended) return;
+    if (isUnfriended || isPublicRoom) return;
     Alert.alert(
       "Unfriend User",
       `Are you sure you want to unfriend ${contact?.deviceName || contactName}?`,
@@ -192,6 +236,9 @@ const ChatScreen = ({ route, navigation }) => {
         <View
           style={[styles.bubble, isMe ? styles.myBubble : styles.otherBubble]}
         >
+          {!isMe && isPublicRoom && item.senderName && (
+            <Text style={styles.senderNameTag}>{item.senderName}</Text>
+          )}
           <Text
             style={[
               styles.messageText,
@@ -223,11 +270,19 @@ const ChatScreen = ({ route, navigation }) => {
   const EmptyChat = () => (
     <View style={styles.emptyContainer}>
       <View style={styles.emptyIcon}>
-        <Feather name="lock" size={28} color="#38BDF8" />
+        <Feather
+          name={isPublicRoom ? "radio" : "lock"}
+          size={28}
+          color="#38BDF8"
+        />
       </View>
-      <Text style={styles.emptyTitle}>Secure Mesh Chat</Text>
+      <Text style={styles.emptyTitle}>
+        {isPublicRoom ? roomDisplayName : "Secure Mesh Chat"}
+      </Text>
       <Text style={styles.emptySubtitle}>
-        Your messages are stored locally and synced when your friend is online.
+        {isPublicRoom
+          ? "Anyone nearby in this area can join and chat here."
+          : "Your messages are stored locally and synced when your friend is online."}
       </Text>
     </View>
   );
@@ -237,7 +292,7 @@ const ChatScreen = ({ route, navigation }) => {
       <KeyboardAvoidingView
         style={styles.container}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
-        keyboardVerticalOffset={Platform.OS === "ios" ? 0 : 0}
+        keyboardVerticalOffset={Platform.OS === "ios" ? insets.top : 0}
       >
         <View style={styles.header}>
           <TouchableOpacity
@@ -248,7 +303,7 @@ const ChatScreen = ({ route, navigation }) => {
           </TouchableOpacity>
           <TouchableOpacity style={styles.headerAvatar} onPress={handleOptions}>
             <Feather
-              name="user"
+              name={isPublicRoom ? "radio" : "user"}
               size={19}
               color={isUnfriended ? "#64748B" : "#38BDF8"}
             />
@@ -256,10 +311,12 @@ const ChatScreen = ({ route, navigation }) => {
           <TouchableOpacity
             style={styles.headerInfo}
             onPress={handleOptions}
-            disabled={isUnfriended}
+            disabled={isUnfriended || isPublicRoom}
           >
             <Text style={styles.headerTitle} numberOfLines={1}>
-              {contact?.deviceName || contactName || "Chat"}
+              {isPublicRoom
+                ? roomDisplayName
+                : contact?.deviceName || contactName || "Chat"}
             </Text>
             <View style={styles.headerStatus}>
               <View
@@ -276,8 +333,25 @@ const ChatScreen = ({ route, navigation }) => {
                 {isUnfriended ? "Unfriended" : statusMeta.label}
               </Text>
             </View>
+            {!isPublicRoom &&
+              contact?.status !== "online" &&
+              contact?.lastLocation?.latitude && (
+                <TouchableOpacity
+                  style={styles.lastLocationPill}
+                  onPress={() =>
+                    Linking.openURL(
+                      `https://www.google.com/maps?q=${contact.lastLocation.latitude},${contact.lastLocation.longitude}`,
+                    )
+                  }
+                >
+                  <Feather name="map-pin" size={10} color="#38BDF8" />
+                  <Text style={styles.lastLocationText}>
+                    Last seen near this location
+                  </Text>
+                </TouchableOpacity>
+              )}
           </TouchableOpacity>
-          {!isUnfriended && (
+          {!isUnfriended && !isPublicRoom && (
             <TouchableOpacity
               style={styles.headerOptions}
               onPress={handleOptions}
@@ -343,7 +417,7 @@ const ChatScreen = ({ route, navigation }) => {
           </View>
         ) : (
           <>
-            {contact?.status !== "online" && (
+            {!isPublicRoom && contact?.status !== "online" && (
               <View style={styles.offlineBar}>
                 <Feather
                   name={contact?.status === "offline" ? "wifi" : "wifi-off"}
@@ -369,15 +443,28 @@ const ChatScreen = ({ route, navigation }) => {
                   value={inputText}
                   onChangeText={setInputText}
                   placeholder={
-                    contact?.status === "online"
-                      ? "Write a message..."
-                      : "In range / offline..."
+                    isPublicRoom
+                      ? "Message this area..."
+                      : contact?.status === "online"
+                        ? "Write a message..."
+                        : "In range / offline..."
                   }
                   placeholderTextColor="#64748B"
                   multiline
                   maxLength={2000}
                   textAlignVertical="center"
                 />
+                <TouchableOpacity
+                  style={styles.locationInlineBtn}
+                  onPress={handleShareLocation}
+                  disabled={sharingLocation}
+                >
+                  <Feather
+                    name="map-pin"
+                    size={19}
+                    color={sharingLocation ? "#334155" : "#38BDF8"}
+                  />
+                </TouchableOpacity>
               </View>
               <TouchableOpacity
                 activeOpacity={0.8}
@@ -431,6 +518,17 @@ const styles = StyleSheet.create({
   headerStatus: { flexDirection: "row", alignItems: "center", marginTop: 3 },
   statusDot: { width: 7, height: 7, borderRadius: 4, marginRight: 5 },
   headerStatusText: { fontSize: 11, color: "#94A3B8" },
+  lastLocationPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginTop: 4,
+  },
+  lastLocationText: {
+    fontSize: 10,
+    color: "#38BDF8",
+    marginLeft: 4,
+    textDecorationLine: "underline",
+  },
   headerOptions: {
     width: 40,
     height: 40,
@@ -495,6 +593,12 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#334155",
   },
+  senderNameTag: {
+    fontSize: 11,
+    fontWeight: "bold",
+    color: "#F59E0B",
+    marginBottom: 3,
+  },
   messageText: { fontSize: 15, lineHeight: 21 },
   myText: { color: "#FFFFFF" },
   otherText: { color: "#E2E8F0" },
@@ -553,20 +657,31 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 44,
     maxHeight: 120,
+    flexDirection: "row",
+    alignItems: "center",
     backgroundColor: "#1E293B",
     borderRadius: 22,
     borderWidth: 1,
     borderColor: "#334155",
-    justifyContent: "center",
-    paddingHorizontal: 14,
+    paddingLeft: 14,
+    paddingRight: 4,
   },
   input: {
+    flex: 1,
     minHeight: 40,
     maxHeight: 105,
     fontSize: 15,
     color: "#F8FAFC",
     paddingTop: Platform.OS === "ios" ? 9 : 6,
     paddingBottom: Platform.OS === "ios" ? 9 : 6,
+  },
+  locationInlineBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: "center",
+    justifyContent: "center",
+    marginLeft: 2,
   },
   sendButton: {
     width: 44,

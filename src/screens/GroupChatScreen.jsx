@@ -1,3 +1,4 @@
+// GroupChatScreen.js
 import { Feather } from "@expo/vector-icons";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -8,6 +9,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  ToastAndroid,
   TouchableOpacity,
   View,
 } from "react-native";
@@ -16,6 +18,7 @@ import {
   useSafeAreaInsets,
 } from "react-native-safe-area-context";
 
+import { getCurrentLocationForSOS } from "../services/locationService";
 import {
   flushOutbox,
   sendGroupMessage,
@@ -51,6 +54,7 @@ const renderTextWithLinks = (text, isMe) => {
 const GroupChatScreen = ({ route, navigation }) => {
   const { groupId, groupName } = route.params || {};
   const [inputText, setInputText] = useState("");
+  const [sharingLocation, setSharingLocation] = useState(false);
   const flatListRef = useRef(null);
   const insets = useSafeAreaInsets();
 
@@ -106,6 +110,28 @@ const GroupChatScreen = ({ route, navigation }) => {
     setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
   };
 
+  const handleShareLocation = async () => {
+    if (sharingLocation) return;
+    setSharingLocation(true);
+    try {
+      const locationData = await getCurrentLocationForSOS();
+      if (!locationData?.locationAvailable) {
+        ToastAndroid.show("Location not available", ToastAndroid.SHORT);
+        return;
+      }
+      const text = `📍 My Location: https://www.google.com/maps?q=${locationData.latitude},${locationData.longitude}`;
+      await sendGroupMessage(groupId, text);
+      setTimeout(
+        () => flatListRef.current?.scrollToEnd({ animated: true }),
+        100,
+      );
+    } catch (error) {
+      ToastAndroid.show("Failed to share location", ToastAndroid.SHORT);
+    } finally {
+      setSharingLocation(false);
+    }
+  };
+
   const renderMessage = ({ item }) => {
     const isMe = item.sender === "me";
     return (
@@ -144,6 +170,7 @@ const GroupChatScreen = ({ route, navigation }) => {
       <KeyboardAvoidingView
         style={styles.container}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
+        keyboardVerticalOffset={Platform.OS === "ios" ? insets.top : 0}
       >
         <TouchableOpacity
           style={styles.header}
@@ -184,6 +211,11 @@ const GroupChatScreen = ({ route, navigation }) => {
           renderItem={renderMessage}
           contentContainerStyle={styles.chatArea}
           showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode={
+            Platform.OS === "ios" ? "interactive" : "on-drag"
+          }
+          removeClippedSubviews={false}
         />
 
         <View
@@ -202,6 +234,17 @@ const GroupChatScreen = ({ route, navigation }) => {
               multiline
               maxLength={2000}
             />
+            <TouchableOpacity
+              style={styles.locationInlineBtn}
+              onPress={handleShareLocation}
+              disabled={sharingLocation}
+            >
+              <Feather
+                name="map-pin"
+                size={19}
+                color={sharingLocation ? "#334155" : "#38BDF8"}
+              />
+            </TouchableOpacity>
           </View>
           <TouchableOpacity
             style={[
@@ -299,20 +342,31 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 46,
     maxHeight: 120,
+    flexDirection: "row",
+    alignItems: "center",
     backgroundColor: "#1E293B",
     borderRadius: 24,
-    paddingHorizontal: 16,
-    justifyContent: "center",
+    paddingLeft: 16,
+    paddingRight: 6,
     marginRight: 8,
     borderWidth: 1,
     borderColor: "#334155",
   },
   input: {
+    flex: 1,
     minHeight: 40,
     maxHeight: 105,
     fontSize: 16,
     color: "#F8FAFC",
     paddingVertical: 10,
+  },
+  locationInlineBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+    marginLeft: 2,
   },
   sendButton: {
     width: 48,
